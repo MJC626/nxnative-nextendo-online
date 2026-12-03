@@ -6,7 +6,9 @@
 
 这是给 [nxnative](https://github.com/seedds/nxnative) 的补丁，让 **马力欧卡丁车 世界 1.8.0**（Switch 2，`0400C3F00006E000`）在 iOS 上通过 [Nextendo Network](https://nextendo.network) 联机。补丁做三件事：主机能真正联网，游戏需要的在线服务都可用，iOS 启动界面加上 Nextendo 登录。
 
-nxnative 原本是离线设计：nifm 永远没网，socket 只在进程内通信，SSL 和 DNS 都是空实现。这个补丁在旁边加了一个可选的联机模式，默认关闭。关闭时主机的行为和原来完全一样。
+在 `7a2f79bc` 上，nxnative 是离线运行的：nifm 永远没网，socket 只在进程内通信，SSL 和 DNS 都是空实现。这个补丁在旁边加了一个可选的联机模式，默认关闭。关闭时主机的行为和原来完全一样。
+
+> **上游后来有了进展。** 现在的 `main` 已经有自己的可选联网模式（`DM_NETWORK=lan` / `online`），下面查清的几个问题上游也各自修好了，见[和上游 `main` 的关系](#和上游-main-的关系)。
 
 ## 现状
 
@@ -61,13 +63,37 @@ git apply /path/to/patches/nextendo-online-mkw-7a2f79bc.patch
 
 ## 查清的问题
 
+其中三个现在上游 `main` 已经修好了（见下一节）。
+
 | 现象 | 原因 | 补丁的处理 |
 |---|---|---|
 | connect 之后游戏马上关掉 socket，报 2321-4992 | SDK 的 C 库（musl）把 errno 放在线程本地区域 +0x1d8，按 **Linux** 编号比较；主机记的是 BSD 编号，也没往那里写 | 联机时把错误码换成 Linux 编号写进去，`SO_ERROR` 也一样 |
 | Pia 解析域名时闪退 | `nn::socket::GetAddrInfo`（C++ 的 `AddrInfo` 版本）是 **Linux** 字段顺序 | 这个接口按 Linux 顺序返回 |
 | 改完后 gRPC 的解析线程闪退 | C 接口 `nnsocketGetAddrInfo` 是 **BSD** 顺序 | 两个接口分开处理 |
 | STUN 成功后报网络错误，没有错误码 | 联机入口要求好友列表就绪 | 好友服务报告可用 |
-| 比赛中途退出联机时闪退 | 主机回答的核心掩码是 `7`（3 个核），游戏的 NPDM 声明的是 0–5 号核。gRPC 按 3 个核分配统计数组，3–5 号核上的线程写到数组外面，踩坏了链表 | `DM_XC_CORE_MASK=0x3f`。根本的修法是主机按每个游戏 NPDM 声明的核来回答 |
+| 比赛中途退出联机时闪退 | 主机回答的核心掩码是 `7`（3 个核），游戏的 NPDM 声明的是 0–5 号核。gRPC 按 3 个核分配统计数组，3–5 号核上的线程写到数组外面，踩坏了链表 | `DM_XC_CORE_MASK=0x3f`。上游 `main` 现在对所有 Switch 2 游戏都回答 `0x3f` |
+
+## 和上游 `main` 的关系
+
+截至 2026 年 12 月，`main` 已经有自己的可选联网功能。这个补丁做得比它早：
+
+| 本补丁（基于 `7a2f79bc`） | `main` 上 |
+|---|---|
+| 真实 TCP/UDP socket | `DM_NETWORK=lan` / `online`（#3324） |
+| Linux errno 写到线程本地区域 +0x1d8 | 写到游戏自己的 `__errno_location`（#3433） |
+| 两种 addrinfo 顺序 | 系统 DNS，按 SDK 决定布局（#3504） |
+| `DM_XC_CORE_MASK=0x3f` | Switch 2 报告 6 个应用核（`f0183b60a9`） |
+| nifm 报告设备 IP | 报告默认路由走的网卡（#3436） |
+
+第三方联机服务暂时不进 `main`。维护者的建议是把 Nextendo 的登录、证书、服务规则放在下游（#2589、#3257、#951）。所以这个仓库之后的打算是改成建在 `DM_NETWORK=online` 之上，只保留 Nextendo 相关的部分：
+
+- 启动界面登录
+- 域名规则
+- CA 证书
+- id token
+- 好友可用
+
+在那之前，照上面的说明在 `7a2f79bc` 上打补丁。
 
 ## 哪些是通用的，哪些要一个游戏一个游戏来
 
@@ -84,7 +110,6 @@ git apply /path/to/patches/nextendo-online-mkw-7a2f79bc.patch
 **每个游戏不同**（按现在的写法）：
 - id token 里的 `aud`（游戏自己的客户端 ID，马车世界是 `ed9e2f05d286f7b8`）和 `tv`（版本号 `1.8.0`），现在写死在 `hle_account.c` 里，需要改成按游戏读取，比如从游戏配置里读。
 - 游戏自己的联机前提条件。马车世界要求好友列表就绪，别的游戏可能检查别的东西。
-- 核心掩码：在主机改成读 NPDM 之前，每个游戏要单独设。
 - 服务器端：Nextendo 要支持这个游戏和这个版本。
 
 所以加一个新游戏主要是补数据和测试，不一定要新写主机代码，但每个游戏都要有人实际试过。

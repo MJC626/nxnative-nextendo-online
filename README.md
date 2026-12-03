@@ -6,7 +6,9 @@
 
 A patch for [nxnative](https://github.com/seedds/nxnative) that lets **Mario Kart World 1.8.0** (Switch 2, `0400C3F00006E000`) play online through [Nextendo Network](https://nextendo.network) on iOS. It does three things: the host gets real networking, the online services become available, and the iOS launcher gets a Nextendo sign-in.
 
-nxnative is designed to run offline: nifm reports no network, sockets are process-local, and SSL and DNS are stubs. This patch adds an opt-in online mode next to that. It is off by default, and with it off the host behaves as before.
+At `7a2f79bc`, nxnative runs offline: nifm reports no network, sockets are process-local, and SSL and DNS are stubs. This patch adds an opt-in online mode next to that. It is off by default, and with it off the host behaves as before.
+
+> **Upstream has since moved on.** `main` now has its own opt-in network mode (`DM_NETWORK=lan` / `online`), and several of the fixes below landed there independently. See [Relation to upstream `main`](#relation-to-upstream-main).
 
 ## Status
 
@@ -100,7 +102,7 @@ The game signs in and matchmakes over NPLN gRPC on TLS port 443, then races over
 
 ## Findings
 
-These came up while bringing the game online. Most are about the SDK or the host, not about Mario Kart World.
+These came up while bringing the game online. Most are about the SDK or the host, not about Mario Kart World. Three of them are fixed on upstream `main` by now (see the next section).
 
 | Symptom | Cause | Fix in the patch |
 |---|---|---|
@@ -108,7 +110,29 @@ These came up while bringing the game online. Most are about the SDK or the host
 | Crash when Pia resolves a name | `nn::socket::GetAddrInfo` (the C++ `AddrInfo` overload) returns musl's **Linux** field order (addr `+0x18`, canonname `+0x20`, next `+0x28`) | That API builds the list in Linux order |
 | Then a crash in gRPC's resolver | The C API `nnsocketGetAddrInfo` uses the **BSD** order (canonname `+0x18`, addr `+0x20`) | The two APIs are handled separately |
 | Network error after STUN, no error code | The online entry needs the friend list to be ready | Friend list availability reported as OK |
-| Crash when leaving an online race | The host answers `GetInfo(CoreMask)` with `7` (3 cores), while the game's NPDM declares cores 0–5. gRPC sizes per-CPU channelz counters from `GetThreadAvailableCoreMask` and indexes them by `GetCurrentCoreNumber`, so threads on cores 3–5 wrote past the array (a call count and a timestamp), corrupting a `ChannelTrace` list | `DM_XC_CORE_MASK=0x3f`. The proper fix is to answer the cores the NPDM declares (ACI0 ThreadInfo) for every game |
+| Crash when leaving an online race | The host answers `GetInfo(CoreMask)` with `7` (3 cores), while the game's NPDM declares cores 0–5. gRPC sizes per-CPU channelz counters from `GetThreadAvailableCoreMask` and indexes them by `GetCurrentCoreNumber`, so threads on cores 3–5 wrote past the array (a call count and a timestamp), corrupting a `ChannelTrace` list | `DM_XC_CORE_MASK=0x3f`. Upstream `main` now answers `0x3f` for every Switch 2 game |
+
+## Relation to upstream `main`
+
+As of December 2026, `main` has opt-in host networking of its own. This patch predates it:
+
+| This patch (on `7a2f79bc`) | On `main` |
+|---|---|
+| Real TCP/UDP sockets | `DM_NETWORK=lan` / `online` (#3324) |
+| Linux errno at thread-local region + `0x1d8` | The game's own `__errno_location` (#3433) |
+| Two `addrinfo` layouts | System DNS with a layout rule per SDK (#3504) |
+| `DM_XC_CORE_MASK=0x3f` | Six application cores on Switch 2 (`f0183b60a9`) |
+| nifm with the device's IP | The interface the default route leaves by (#3436) |
+
+Third-party online services are out of scope for `main` for now. The maintainers suggest keeping Nextendo sign-in, certificates and service policy downstream (#2589, #3257, #951). So the plan for this repository is to rebase onto `DM_NETWORK=online` and keep only the Nextendo parts:
+
+- the launcher's sign-in;
+- the DNS rules;
+- the CA;
+- the id token;
+- the friends availability.
+
+Until then, use the patch on `7a2f79bc` as described above.
 
 ## What is generic, and what is per game
 
@@ -127,7 +151,6 @@ These came up while bringing the game online. Most are about the SDK or the host
 
 - **The id token's claims.** `aud` (the game's client, `ed9e2f05d286f7b8` for Mario Kart World) and `tv` (display version `1.8.0`) are written for this game in `hle_account.c`. They would need a per-game source, for example the profile.
 - **The game's own online gates.** Mario Kart World needs the friend list ready; other games may check something else.
-- **The core mask** until the host reads it from the NPDM.
 - **Server support.** Nextendo has to support the game and that version.
 
 So adding another game is mostly a matter of data plus testing, not new host code, but each game does need someone to try it.
