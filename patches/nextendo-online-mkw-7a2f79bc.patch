@@ -1,0 +1,1253 @@
+diff --git a/dm/games/settings.py b/dm/games/settings.py
+index 6586e73d..bd65ac84 100644
+--- a/dm/games/settings.py
++++ b/dm/games/settings.py
+@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent / 'tools'))
+ import game, nacp, nso_syms
+ 
+-SECTIONS = ('Game', 'Controls', 'Performance')   # headings on the single settings screen
++SECTIONS = ('Game', 'Controls', 'Performance', 'Online')   # headings on the single settings screen (Online: shown by the iOS launcher's own Nextendo section, NextendoLogin.swift)
+ SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows only by optional fields, so a reader of 1 reads every 1
+ # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
+ # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+index 137e1217..18480468 100644
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -20,6 +20,7 @@ DM_FPS_TARGET	choice	30=30 fps,40=40 fps?fixups:FRAME_STEP_120,60=60 fps,120=120
+ DM_DYNAMIC_RESOLUTION	toggle	-	0	fixups:DYNAMIC_RESOLUTION	Game	Dynamic resolution	Lets the game lower its resolution under load. Turn off to keep full resolution for the selected console mode.
+ DM_RENDER_SCALE	range	0.5:1.0:0.05	1.0	fixups:RENDER_SCALE	Game	Render scale		level=basic
+ DM_OPMODE	choice	1=Docked,0=Handheld	DM_GAME_OPMODE	always	Game	Console mode		level=basic
++DM_XC_ONLINE	toggle	-	0	platform:ios	Online	Online play (Nextendo)	Real networking for online play: Nintendo's server names go to the Nextendo Network servers and its certificate is trusted. Sign in to Nextendo first. Takes effect at the next start.
+ DM_PRESENT_UPSCALE	choice	off=Standard,metalfx=MetalFX	off	always	Game	Upscaling	Uses more GPU time and can increase heat.
+ DM_UPSCALER	choice	game=Game's own,metalfx=MetalFX	game	DM_GAME_UPSCALER_N!=0	Game	Game's upscaler
+ DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter picture on an HDR (EDR) screen. A brighter screen uses more power.
+diff --git a/dm/host/hle_account.c b/dm/host/hle_account.c
+index 2433d6d4..0bf0fced 100644
+--- a/dm/host/hle_account.c
++++ b/dm/host/hle_account.c
+@@ -1,6 +1,9 @@
+ // nn::account: durable local profiles, process-local open sessions, and the native user selector.
+ // Online accounts remain unavailable. DM_NICK names user 1 (default Player).
+ #include "hle.h"
++#include <stdlib.h>
++#include <time.h>
++#include "hle_net.h"   // nextendo-online: dm_online
+ #include "front.h"
+ #include "account_users.h"
+ 
+@@ -155,16 +158,49 @@ HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Ui
+ }
+ HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "DM_NICK for user 1, Player N for other registered users", Result, h_acc_GetNick, char *nick, const Uid *uid) {
+     int i = dm_account_user(uid); if (i < 0) return RES_FAIL;
+-    user_nickname(nick, i); return RES_OK;
++    user_nickname(nick, i);
++    const char *nx = i == 0 && dm_online() ? getenv("DM_XC_NX_NAME") : NULL;   // nextendo-online: online, user 1 is the signed-in Nextendo user (the name other players see)
++    if (nx && *nx) { size_t n = strlen(nx); if (n > 32) { n = 32; while (n && ((unsigned char)nx[n] & 0xc0) == 0x80) n--; } memset(nick, 0, 33); memcpy(nick, nx, n); }
++    return RES_OK;
+ }
+ 
++// ---------- nextendo-online: the network service account when online (DM_XC_ONLINE=1) ----------
++// Nextendo Network (wiki.nextendo.network/developers, "Switch 2 emulators and recomps"): the id token the game sends to its servers' Auth is a JWT whose only trusted
++// claim is nnex, the player's nx2 game token (POST /api/nex-token); the rest only has the console token's shape. The step-1 debug build takes the nx2 from
++// DM_XC_NX_TOKEN (Documents/env.txt) and without it sends "nx2.none", which the server refuses (Mario Kart World: 2321-2304): that refusal shows the network, TLS and gRPC work
++static size_t nx_b64url(const uint8_t *in, size_t n, char *out) {
++    static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"; size_t o = 0;
++    for (size_t i = 0; i < n; i += 3) {
++        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
++        out[o++] = k[v >> 18]; out[o++] = k[v >> 12 & 63]; if (i + 1 < n) out[o++] = k[v >> 6 & 63]; if (i + 2 < n) out[o++] = k[v & 63];
++    }
++    out[o] = 0; return o;
++}
++static uint64_t nx_account_id(void) { const char *e = getenv("DM_XC_NX_PID"); uint64_t pid = e ? strtoull(e, NULL, 10) : 1; return 0x4e58ull << 48 | (pid & 0xffffffffffffull); }
++static Result nx_id_token(uint64_t *n, char *buf, uint64_t sz) {
++    const char *tok = getenv("DM_XC_NX_TOKEN"); if (!tok || !*tok) tok = "nx2.none";
++    for (const char *c = tok; *c; c++) if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) { tok = "nx2.none"; break; }
++    char claims[2048]; uint64_t now = (uint64_t)time(NULL), id = nx_account_id();
++    int cn = snprintf(claims, sizeof claims, "{\"iss\":\"https://e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com\",\"aud\":\"ed9e2f05d286f7b8\",\"typ\":\"id_token\","
++                      "\"sub\":\"%016llx\",\"di\":\"%016llx\",\"sn\":\"XAW10000000000\",\"hm\":true,\"tv\":\"1.8.0\",\"iat\":%llu,\"exp\":%llu,\"nnex\":\"%s\"}",
++                      (unsigned long long)id, (unsigned long long)id, (unsigned long long)now, (unsigned long long)now + 3600, tok);
++    if (cn <= 0 || cn >= (int)sizeof claims) return RES_FAIL;
++    static const char hdr[] = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"; uint8_t sig[64]; for (int i = 0; i < 64; i++) sig[i] = (uint8_t)arc4random();
++    char out[4096]; size_t o = nx_b64url((const uint8_t *)hdr, sizeof hdr - 1, out); out[o++] = '.';
++    o += nx_b64url((const uint8_t *)claims, (size_t)cn, out + o); out[o++] = '.'; o += nx_b64url(sig, sizeof sig, out + o);
++    if (!buf || sz <= o) return RES_FAIL;
++    memcpy(buf, out, o + 1); if (n) *n = o;
++    static int said; if (!said++) LOG("[net] network service account id token: %zu bytes, nnex %s (nextendo-online)", o, strcmp(tok, "nx2.none") ? "from DM_XC_NX_TOKEN" : "nx2.none (no token: the server refuses the sign-in)");
++    return RES_OK;
++}
+ // ---------- Online accounts: cut ----------
+ // The host has only local accounts. Return the result of cancelling the SDK account applet,
+ // ResultCancelledByUser (2124-0001). See "The network account check is cancelled offline" in docs/reference/services.md.
+-HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "offline network account check returns applet cancellation", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return RES_ACC_CANCELED; }
+-HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account, out of scope; cut", Result, h_acc_GetNsaId, void *id, const UserHandle *h) { (void)id; (void)h; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
+-    (void)buf; (void)sz; (void)h; if (n) *n = 0; return RES_FAIL;
++HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "offline network account check returns applet cancellation; online (nextendo-online): available", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return dm_online() ? RES_OK : RES_ACC_CANCELED; }
++HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account, out of scope; cut. Online (nextendo-online): NX + the Nextendo pid", Result, h_acc_GetNsaId, void *id, const UserHandle *h) { (void)h; if (dm_online() && id) { uint64_t v = nx_account_id(); memcpy(id, &v, sizeof v); return RES_OK; } return RES_FAIL; }
++HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut. Online (nextendo-online): a JWT carrying the nx2", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
++    (void)h; if (dm_online()) return nx_id_token(n, buf, sz);
++    (void)buf; (void)sz; if (n) *n = 0; return RES_FAIL;
+ }
+ HLE_FORCE("_ZN2nn7account40ShowLicenseRequirementsForNetworkServiceERKNS0_10UserHandleE", "online membership notice applet, out of scope; cut", Result, h_acc_ShowLic, const UserHandle *h) { (void)h; return RES_FAIL; }
+ // The Nintendo Account's cached profile (birthday, country): no Nintendo Account is linked on the host, so loading fails and the game skips its getters (Big Brain Academy: Brain vs. Brain, main+0xab8bc)
+@@ -178,9 +214,9 @@ HLE_FORCE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAc
+ // in main (main+0x5b64f0), which the D1Ev takeover below never sees. A host constructor that wrote no memory left the allocator's bytes in the vtable word,
+ // and that call jumped through them (docs/reference/services.md, "An account AsyncContext needs its SDK constructor").
+ // NintendoAccountAuthorizationRequestContext has no vtable: its constructor writes no memory, and its contents are read and written only by the interfaces below.
+-HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { (void)ctx; (void)h; return RES_FAIL; }
++HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "network service account token, out of scope; cut. Online (nextendo-online): done at once", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { (void)ctx; (void)h; return dm_online() ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn7account12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "async completion event; fires immediately", Result, h_acc_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
+-HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "async result; networking is cut, always fails", Result, h_acc_AcGetRes, void *self) { (void)self; return RES_FAIL; }
++HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "async result; networking is cut, always fails. Online (nextendo-online): success (the token request)", Result, h_acc_AcGetRes, void *self) { (void)self; return dm_online() ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextC1Ev", "Nintendo Account authorization, out of scope; the constructor writes no memory", void, h_acc_NaCtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextD1Ev", "Nintendo Account authorization, out of scope", void, h_acc_NaDtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn7account41CreateNintendoAccountAuthorizationRequestEPNS0_42NintendoAccountAuthorizationRequestContextERKNS0_10UserHandleERKNS0_45NintendoAccountAuthorizationRequestParametersEPvm",
+@@ -236,7 +272,7 @@ HLE_FORCE("_ZN2nn7account27StoreSaveDataThumbnailImageERKNS0_3UidEPKvm", "save-d
+     (void)uid; (void)img; (void)n; return RES_OK;
+ }
+ HLE_FORCE("_ZN2nn7account28DeleteSaveDataThumbnailImageERKNS0_3UidE", "save-data thumbnail; the host keeps none", Result, h_acc_DeleteThumb, const Uid *uid) { (void)uid; return RES_OK; }
+-HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "network service account, out of scope; always unavailable", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { (void)h; *out = 0; return RES_OK; }
++HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "network service account, out of scope; always unavailable. Online (nextendo-online): available", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { (void)h; *out = (uint8_t)dm_online(); return RES_OK; }
+ HLE_FORCE("_ZN2nn7account9CloseUserERKNS0_10UserHandleE", "close exactly this session; other opens remain live", void, h_acc_CloseUser, const UserHandle *h) {
+     if (!h) return;
+     int user = dm_uid_user(h);
+diff --git a/dm/host/hle_friends.c b/dm/host/hle_friends.c
+index 4003a4b0..5e8b88fe 100644
+--- a/dm/host/hle_friends.c
++++ b/dm/host/hle_friends.c
+@@ -2,6 +2,7 @@
+ // Not cut: the getters of Friend / Profile / FriendPresence and the constructors of Friend / Profile / UserPresence (they only read and write the game's own objects and do not go through the service).
+ // Unless stated otherwise (presence and the notification queue are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
+ #include "hle.h"
++#include "hle_net.h"   // nextendo-online: dm_online
+ 
+ // Notification event that never fires (GetSystemEvent-style calls return a pointer; bound on the guest thread on first use)
+ static _Alignas(16) uint8_t g_ev_notify[0x100], g_ev_invite[0x100];
+@@ -12,14 +13,14 @@ HLE_FORCE("_ZN2nn7friends10InitializeEv", "connects to the friends service (cut)
+ HLE_FORCE("_ZN2nn7friends12AsyncContextC1Ev", "async context creates no session (cut)", void, h_fr_AcCtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn7friends12AsyncContextD1Ev", "async context has no session to close (cut)", void, h_fr_AcDtor, void *self) { (void)self; }
+ HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "completion event fires immediately (cut)", Result, h_fr_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
+-HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result always fails (cut)", Result, h_fr_AcResult, const void *self) { (void)self; return RES_FAIL; }
++HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result always fails (cut); online (nextendo-online): success", Result, h_fr_AcResult, const void *self) { (void)self; return dm_online() ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends12AsyncContext6CancelEv", "async context has nothing to cancel (cut)", Result, h_fr_AcCancel, void *self) { (void)self; return RES_OK; }
+ // Lists / profiles / play history
+ HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty (cut)", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
+     (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL;
+ }
+-HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsureNoUid, void *ctx) { (void)ctx; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPb", "friend list unavailable (cut)", Result, h_fr_ListAvailNoUid, uint8_t *out) { if (out) *out = 0; return RES_OK; }
++HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", "friend list (cut): the request fails at once; online (nextendo-online): done", Result, h_fr_ListEnsureNoUid, void *ctx) { (void)ctx; return dm_online() ? RES_OK : RES_FAIL; }
++HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPb", "friend list unavailable (cut); online (nextendo-online): available (empty)", Result, h_fr_ListAvailNoUid, uint8_t *out) { if (out) *out = (uint8_t)dm_online(); return RES_OK; }
+ // Blocked users, SDK 4's overload without a Uid: an empty list and success. Dark Souls Remastered asks after the opening movie and turns a failure into an error for the error applet
+ // (main+0x8ff9f0). The Uid overload below reports a failure, which DRAGON QUEST XI S takes as it is
+ HLE_FORCE("_ZN2nn7friends18GetBlockedUserListEPiPNS_7account23NetworkServiceAccountIdEii", "blocked user list is empty (cut)", Result, h_fr_GetBlocked4, int *count, void *out, int off, int n) {
+@@ -43,7 +44,7 @@ HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkS
+           Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { (void)f; (void)ids; (void)n; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut)", Result, h_fr_FriendUpdate, void *self) { (void)self; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is not registered (cut)",
+-          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_FAIL; }
++          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return dm_online() ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key unavailable (cut)",
+           Result, h_fr_GetPHKey, void *k, const void *uid, int local) { (void)k; (void)uid; (void)local; return RES_FAIL; }
+ // The form without a Uid (SDK 20; Super Nintendo Entertainment System – Nintendo Classics 6.0.0 asks first thing in nnMain, main+0xc608): the SDK's own opens the friends service and
+diff --git a/dm/host/hle_misc.c b/dm/host/hle_misc.c
+index 4294b266..7bc65980 100644
+--- a/dm/host/hle_misc.c
++++ b/dm/host/hle_misc.c
+@@ -1,6 +1,7 @@
+ // Miscellaneous service layer: add-on content / shop / error applet / profanity filter / server name resolution / parental controls / software keyboard.
+ // On the real device each goes through IPC or a system applet; the host gives results as single-player offline. Pure-computation SDK parts (hash, util, software Opus) are not taken over, the original implementation is used directly.
+ #include "hle.h"
++#include "hle_net.h"   // nextendo-online: dm_online
+ #include <dirent.h>
+ 
+ // ---------- aoc add-on content (the DLC NSPs in the player's folder) / ec shop (excluded) ----------
+@@ -174,8 +175,8 @@ HLE_FORCE("_ZN2nn3ngc15ProfanityFilter11SetMaskModeENS1_8MaskModeE", "profanity
+ HLE_FORCE("_ZN2nn3ngc15ProfanityFilter8FinalizeEv", "profanity filter shutdown; the host mounted no word list", void, h_ngc_Fini, void *self) { (void)self; }
+ 
+ // ---------- nsd server name resolution / pctl free communication: networking, out of scope ----------
+-HLE_FORCE("_ZN2nn3nsd7ResolveEPNS0_4FqdnERKS1_", "server name resolution, networking out of scope; cut", Result, h_nsd_Resolve, void *out, const void *in) { (void)out; (void)in; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", "server name resolution, networking out of scope; cut", Result, h_nsd_ResolveEx, void *out, const void *in) { (void)out; (void)in; return RES_FAIL; }
++HLE_FORCE("_ZN2nn3nsd7ResolveEPNS0_4FqdnERKS1_", "server name resolution, networking out of scope; cut. Online (nextendo-online): the name as it is (Fqdn char[256]), resolved by the socket layer's rules", Result, h_nsd_Resolve, void *out, const void *in) { if (dm_online() && out && in) { memcpy(out, in, 0x100); return RES_OK; } (void)out; (void)in; return RES_FAIL; }
++HLE_FORCE("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_", "server name resolution, networking out of scope; cut. Online (nextendo-online): the name as it is (Fqdn char[256]), resolved by the socket layer's rules", Result, h_nsd_ResolveEx, void *out, const void *in) { if (dm_online() && out && in) { memcpy(out, in, 0x100); return RES_OK; } (void)out; (void)in; return RES_FAIL; }
+ // bool arguments only look at the low 8 bits; returns bool
+ // The permission query answers as TryBegin / IsFreeCommunicationAvailable do: the SDK's version calls the pctl service (pctl::detail::ipc::GetService), which the host never opens (DRAGON QUEST XI S imports it; from PR #38)
+ HLE_FORCE("_ZN2nn4pctl32CheckFreeCommunicationPermissionEb", "parental controls · permission to communicate with others, networking out of scope; never, no system UI", unsigned, h_pctl_CheckFree, unsigned show_ui) { (void)show_ui; return 0; }
+diff --git a/dm/host/hle_net.c b/dm/host/hle_net.c
+index 305d8429..fdc60325 100644
+--- a/dm/host/hle_net.c
++++ b/dm/host/hle_net.c
+@@ -3,6 +3,18 @@
+ #include "hle_net.h"
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <arpa/inet.h>   // nextendo-online: host sockets and name resolution
++#include <errno.h>
++#include <fcntl.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++static uint64_t net_ms(void) { static _Atomic uint64_t t0; uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), z = 0; atomic_compare_exchange_strong(&t0, &z, now); return (now - atomic_load(&t0)) / 1000000; }
++#define NLOG(fmt, ...) LOG("[net] +%llums " fmt, (unsigned long long)net_ms(), ##__VA_ARGS__)   // nextendo-online diagnostics: ms since the first network call
+ 
+ HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
+ // SDK 21 (Star Fox) inlines nn::socket::Initialize(const Config &) into the game, and the service connection is this call
+@@ -25,10 +37,10 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
+     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
+     return h > 0;
+ }
+-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { return 0; }
++HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; online (nextendo-online): available", int, h_nifm_Available, void) { return dm_online(); }
+ // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
+ HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { return 0; }
+-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
++HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP; online (nextendo-online): the device's", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return dm_online() && !dm_net_ipconfig(a, NULL, NULL, NULL, NULL) ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
+ HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
+ HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Finalize, void) { return RES_OK; }
+@@ -39,7 +51,20 @@ HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Fin
+ // these structures/flags unchanged; FreeBSD11 sys/socket.h and netinet/in.h). IPv4 payloads retain packet boundaries; the per-endpoint queue holds at most256 packets/1MiB.
+ #define SK_ENETDOWN 50
+ static __thread int t_skerr = SK_ENETDOWN;
+-static int sk_error(int error) { t_skerr = error; return -1; }
++// nextendo-online: online, the error a call leaves is the C library's number, and it is also written to the guest thread's errno. SDK 21's nnmusl keeps errno at
++// ThreadLocalRegion + 0x1d8 (__errno_location: mrs tpidrro_el0; add #0x1d8; DM_XC_ERRNO_OFF another offset), and Mario Kart World's gRPC reads it after nnsocketConnect and
++// compares it with Linux's numbers (EAGAIN 11, EINPROGRESS 115: main+0x10e17b8 in 1.8.0); the offline service's numbers are FreeBSD's (Darwin's), translated here
++int dm_online(void);
++static int bsd_to_linux(int e) {
++    static const uint8_t k[67] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
++                                  11, 115, 114, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 40, 36, 112, 113, 39};
++    return e >= 0 && e < 67 ? k[e] : e;
++}
++static void guest_errno(int e) {
++    static long off = -1; if (off < 0) { const char *v = getenv("DM_XC_ERRNO_OFF"); off = v && *v ? strtol(v, NULL, 0) : 0x1d8; }
++    uint8_t *tlr = pthread_getspecific(g_keytlr); if (tlr && off > 0 && off < 0x200) *(int *)(tlr + off) = e;
++}
++static int sk_error(int error) { if (dm_online()) { t_skerr = bsd_to_linux(error); guest_errno(t_skerr); } else t_skerr = error; return -1; }
+ static int sk_fail(void) { return sk_error(SK_ENETDOWN); }
+ int dm_sk_errno(void) { return t_skerr; }
+ #define SKF(m, cname, ...) HLE_FORCE(m, "local BSD descriptor service; remote networking unavailable", int, cname, __VA_ARGS__)
+@@ -55,7 +80,7 @@ typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port;
+ static struct {
+     uint64_t count, generation; int used, flags, fdflags;
+     uint32_t addr, peer_addr; uint16_t port, peer_port;
+-    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf;
++    int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf, hfd;   // hfd: the host socket of an SK_REAL slot (nextendo-online)
+     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
+ } g_efd[EFD_MAX];
+ static uint64_t g_sk_generation;
+@@ -75,15 +100,317 @@ static int sk_udp_locked(int fd) { return sk_used(fd) && g_efd[fd].used == SK_UD
+ static int efd_create(uint64_t v, int flags) {
+     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_EFD);
+     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
+-    pthread_mutex_unlock(&g_efd_m); return fd;
++    pthread_mutex_unlock(&g_efd_m);
++    if (dm_online()) NLOG("eventfd %d create value %llu flags %#x", fd, (unsigned long long)v, flags);   // nextendo-online
++    return fd;
++}
++// ---------- nextendo-online: real networking for online play (DM_XC_ONLINE=1, the launcher's Online play) ----------
++// With it on, the service's TCP / UDP descriptors are host sockets (an SK_REAL slot keeps the host fd), names under nintendo.net / .com / .co.jp resolve to
++// Nextendo Network's servers (wiki.nextendo.network/developers, "Switch 2 emulators and recomps": nncs2-*.n.n.srv.nintendo.net to its NAT host, the rest to its
++// server host), nifm reports the network up and ssl's built-in authorities are Nextendo's CA, so a game's own TLS (Mario Kart World's NPLN gRPC, in its embedded
++// OpenSSL) verifies their certificates. Horizon's BSD ABI is FreeBSD's, and so is Darwin's: sockaddr_in, msghdr, pollfd, addrinfo, hostent and the errno, MSG_*,
++// SOL_SOCKET / SO_* and POLL* numbers match; AF_INET6 (28 / 30) and O_NONBLOCK (0x800 / 4) do not. The host descriptor is always non-blocking: a blocking guest
++// call waits in poll slices of 100 ms (and SO_RCVTIMEO / SO_SNDTIMEO are kept here, as for local UDP)
++enum { SK_REAL = 3 };
++int dm_online(void) {
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("DM_XC_ONLINE"); v = e && atoi(e) > 0;
++        LOG("[net] online play %s (DM_XC_ONLINE; nextendo-online)", v ? "on: host sockets, Nextendo Network name rules and CA" : "off: the offline BSD service"); }
++    return v;
++}
++static int sk_real_locked(int fd) { return sk_used(fd) && g_efd[fd].used == SK_REAL; }
++typedef struct { int h, nb; int64_t rto, sto; } real_t;
++static int real_get(int fd, real_t *r) {
++    dm_host_mutex_lock(&g_efd_m); int ok = sk_real_locked(fd);
++    if (ok) { r->h = g_efd[fd].hfd; r->nb = (g_efd[fd].flags & SK_NONBLOCK) != 0; r->rto = g_efd[fd].recv_timeout; r->sto = g_efd[fd].send_timeout; }
++    pthread_mutex_unlock(&g_efd_m); return ok;
++}
++static int real_err(void) { return sk_error(errno ? errno : SK_EINVAL); }
++static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++static int real_wait(int h, short ev, int64_t timeout_ns) {   // 0 ready; -1 timed out (EAGAIN) or failed
++    uint64_t t0 = mono_ns();
++    for (;;) {
++        struct pollfd p = {h, ev, 0}; int r = poll(&p, 1, 100);
++        if (r > 0) return 0;
++        if (r < 0 && errno != EINTR) return -1;
++        if (timeout_ns > 0 && (int64_t)(mono_ns() - t0) >= timeout_ns) { errno = EAGAIN; return -1; }
++    }
++}
++static int addr_in(const void *a, unsigned n, struct sockaddr_storage *ss, socklen_t *sl) {
++    if (!a || n < 8) { errno = EINVAL; return -1; }
++    memset(ss, 0, sizeof *ss); memcpy(ss, a, n < sizeof *ss ? n : sizeof *ss);
++    uint8_t fam = ((const uint8_t *)a)[1];
++    if (fam == 2) { ss->ss_family = AF_INET; *sl = sizeof(struct sockaddr_in); }
++    else if (fam == 28) { ss->ss_family = AF_INET6; *sl = sizeof(struct sockaddr_in6); }
++    else { errno = EAFNOSUPPORT; return -1; }
++    ss->ss_len = (uint8_t)*sl; return 0;
++}
++static void addr_out(const struct sockaddr_storage *ss, socklen_t sl, void *a, unsigned *n) {
++    if (!a || !n) return;
++    uint8_t b[sizeof(struct sockaddr_storage)]; if (sl > sizeof b) sl = sizeof b; memcpy(b, ss, sl);
++    b[0] = (uint8_t)sl; if (ss->ss_family == AF_INET6) b[1] = 28;
++    memcpy(a, b, *n < sl ? *n : sl); *n = sl;
++}
++static const char *addr_str(const struct sockaddr_storage *ss, char *o, size_t n) {
++    char ip[64] = "?"; unsigned port = 0;
++    if (ss->ss_family == AF_INET) { const struct sockaddr_in *s4 = (const void *)ss; inet_ntop(AF_INET, &s4->sin_addr, ip, sizeof ip); port = ntohs(s4->sin_port); }
++    else if (ss->ss_family == AF_INET6) { const struct sockaddr_in6 *s6 = (const void *)ss; inet_ntop(AF_INET6, &s6->sin6_addr, ip, sizeof ip); port = ntohs(s6->sin6_port); }
++    snprintf(o, n, "%s:%u", ip, port); return o;
++}
++static int real_socket(int family, int type, int protocol) {   // -2: not one the host takes (the offline service's)
++    int base = type & 0xff, nb = (type & (0x20000000 | 0x800)) != 0;   // SOCK_NONBLOCK: FreeBSD's or Linux's (nnmusl)
++    int fam = family == 2 ? AF_INET : family == 28 ? AF_INET6 : -1;
++    if (fam < 0 || (base != 1 && base != 2)) return -2;
++    int h = socket(fam, base == 1 ? SOCK_STREAM : SOCK_DGRAM, protocol == 6 || protocol == 17 ? protocol : 0);
++    if (h < 0) return real_err();
++    int one = 1, zero = 0; setsockopt(h, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
++    if (fam == AF_INET6) setsockopt(h, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);   // v4-mapped peers (gRPC dials IPv4 that way)
++    fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
++    dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_REAL);
++    if (fd >= 0) { g_efd[fd].hfd = h; g_efd[fd].flags = nb ? SK_NONBLOCK : 0; }
++    pthread_mutex_unlock(&g_efd_m);
++    if (fd < 0) { close(h); return -1; }
++    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 24) NLOG("socket %d: host %s %s (fd %d)", fd, fam == AF_INET ? "IPv4" : "IPv6", base == 1 ? "TCP" : "UDP", h);
++    return fd;
++}
++static int real_close(int fd) {   // -2: not a host socket
++    dm_host_mutex_lock(&g_efd_m);
++    if (!sk_real_locked(fd)) { pthread_mutex_unlock(&g_efd_m); return -2; }
++    int h = g_efd[fd].hfd; g_efd[fd].used = 0; g_efd[fd].hfd = -1; pthread_cond_broadcast(&g_efd_c);
++    pthread_mutex_unlock(&g_efd_m); close(h);
++    static _Atomic int said; if (atomic_fetch_add(&said, 1) < 32) NLOG("close %d (host fd %d)", fd, h);
++    return 0;
++}
++static int real_connect(const real_t *r, int fd, const void *a, unsigned n) {
++    struct sockaddr_storage ss; socklen_t sl; if (addr_in(a, n, &ss, &sl)) return real_err();
++    char who[80]; static _Atomic int said; int log = atomic_fetch_add(&said, 1) < 64;
++    if (!connect(r->h, (struct sockaddr *)&ss, sl)) { if (log) NLOG("connect %d → %s: connected", fd, addr_str(&ss, who, sizeof who)); return 0; }
++    if (errno != EINPROGRESS) { int e = errno; if (log) NLOG("connect %d → %s: errno %d", fd, addr_str(&ss, who, sizeof who), e); errno = e; return real_err(); }
++    if (r->nb) { if (log) NLOG("connect %d → %s: in progress (non-blocking)", fd, addr_str(&ss, who, sizeof who)); errno = EINPROGRESS; return real_err(); }
++    if (real_wait(r->h, POLLOUT, r->sto)) return real_err();
++    int err = 0; socklen_t el = sizeof err; getsockopt(r->h, SOL_SOCKET, SO_ERROR, &err, &el);
++    if (log) NLOG("connect %d → %s: %s %d", fd, addr_str(&ss, who, sizeof who), err ? "errno" : "connected", err);
++    if (err) { errno = err; return real_err(); }
++    return 0;
++}
++static void pkt_log(const char *what, int h, const struct sockaddr_storage *ss, const void *d, long n) {   // nextendo-online diagnostics: datagrams with an address
++    static _Atomic int said; if (atomic_fetch_add(&said, 1) >= 400) return;
++    char who[80] = "-", hex[3 * 32 + 1] = ""; if (ss) addr_str(ss, who, sizeof who);
++    for (long i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, "%02x ", ((const uint8_t *)d)[i]);
++    NLOG("%s host fd %d %s %ld bytes: %s", what, h, who, n, hex);
++}
++static long real_send(const real_t *r, const void *d, unsigned long n, int flags, const void *a, unsigned al) {
++    struct sockaddr_storage ss; socklen_t sl = 0; if (a && al && addr_in(a, al, &ss, &sl)) return real_err();
++    int f = flags & 1, dontwait = (flags & 0xc0) || r->nb;   // OOB; DONTWAIT (BSD 0x80 or Linux 0x40) is ours: the host descriptor never blocks
++    for (;;) {
++        ssize_t k = sl ? sendto(r->h, d, n, f, (struct sockaddr *)&ss, sl) : send(r->h, d, n, f);
++        static _Atomic int said; int log = atomic_fetch_add(&said, 1) < 600;
++        if (k >= 0) { if (sl) pkt_log("sendto", r->h, &ss, d, (long)k); else if (log) NLOG("send host fd %d: %zd of %lu bytes", r->h, k, n); return (long)k; }
++        if (errno != EAGAIN || dontwait) { int e = errno; if (log || e != EAGAIN) NLOG("send host fd %d: errno %d", r->h, e); errno = e; return real_err(); }
++        if (real_wait(r->h, POLLOUT, r->sto)) return real_err();
++    }
++}
++static long real_recv(const real_t *r, void *d, unsigned long n, int flags, void *a, unsigned *al) {
++    int f = flags & 3, dontwait = (flags & 0xc0) || r->nb;   // OOB, PEEK
++    for (;;) {
++        struct sockaddr_storage ss; socklen_t sl = sizeof ss;
++        ssize_t k = a ? recvfrom(r->h, d, n, f, (struct sockaddr *)&ss, &sl) : recv(r->h, d, n, f);
++        static _Atomic int said; int log = atomic_fetch_add(&said, 1) < 600;
++        if (k >= 0) { if (a) pkt_log("recvfrom", r->h, &ss, d, (long)k); else if (log || !k) NLOG("recv host fd %d: %zd bytes%s", r->h, k, k ? "" : " (closed by the peer)"); if (a) addr_out(&ss, sl, a, al); return (long)k; }
++        if (errno != EAGAIN || dontwait) { int e = errno; if (e != EAGAIN) NLOG("recv host fd %d: errno %d", r->h, e); errno = e; return real_err(); }
++        if (real_wait(r->h, POLLIN, r->rto)) return real_err();
++    }
++}
++// msghdr is the same struct on both sides (name, namelen, iov, iovlen, control, controllen, flags); only the name's family byte is converted
++static long real_msg(const real_t *r, void *m, int flags, int out) {
++    struct msghdr h; memcpy(&h, m, sizeof h);
++    struct sockaddr_storage ss; socklen_t sl = sizeof ss; void *gname = h.msg_name; unsigned gnl = h.msg_namelen;
++    if (out && gname) { if (addr_in(gname, gnl, &ss, &sl)) return real_err(); h.msg_name = &ss; h.msg_namelen = sl; }
++    else if (!out && gname) { h.msg_name = &ss; h.msg_namelen = sizeof ss; }
++    int f = flags & (out ? 1 : 3), dontwait = (flags & 0xc0) || r->nb;
++    for (;;) {
++        ssize_t k = out ? sendmsg(r->h, &h, f) : recvmsg(r->h, &h, f);
++        { static _Atomic int said; int e = errno; if (atomic_fetch_add(&said, 1) < 600 || (k < 0 && e != EAGAIN) || !k) NLOG("%s host fd %d: %zd%s", out ? "sendmsg" : "recvmsg", r->h, k, k < 0 ? (e == EAGAIN ? " (would block)" : " (failed)") : " bytes"); errno = e; }
++        if (k >= 0) {
++            if (!out) { struct msghdr *g = m; if (gname) { unsigned n = gnl; addr_out(&ss, h.msg_namelen, gname, &n); g->msg_namelen = n; } g->msg_controllen = h.msg_controllen; g->msg_flags = h.msg_flags; }
++            return (long)k;
++        }
++        if (errno != EAGAIN || dontwait) return real_err();
++        if (real_wait(r->h, out ? POLLOUT : POLLIN, out ? r->sto : r->rto)) return real_err();
++    }
++}
++long dm_sk_sendmsg(int fd, void *m, int flags) { real_t r; if (!m) return sk_error(SK_EINVAL); if (!real_get(fd, &r)) return sk_fail(); return real_msg(&r, m, flags, 1); }
++long dm_sk_recvmsg(int fd, void *m, int flags) { real_t r; if (!m) return sk_error(SK_EINVAL); if (!real_get(fd, &r)) return sk_fail(); return real_msg(&r, m, flags, 0); }
++int dm_sk_listen(int fd, int backlog) { real_t r; if (!real_get(fd, &r)) return sk_fail(); return listen(r.h, backlog) ? real_err() : 0; }
++int dm_sk_accept(int fd, void *a, unsigned *n) {
++    real_t r; if (!real_get(fd, &r)) return sk_fail();
++    for (;;) {
++        struct sockaddr_storage ss; socklen_t sl = sizeof ss; int h = accept(r.h, (struct sockaddr *)&ss, &sl);
++        if (h >= 0) {
++            int one = 1; setsockopt(h, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); fcntl(h, F_SETFL, fcntl(h, F_GETFL) | O_NONBLOCK);
++            dm_host_mutex_lock(&g_efd_m); int nfd = sk_new_locked(SK_REAL); if (nfd >= 0) g_efd[nfd].hfd = h; pthread_mutex_unlock(&g_efd_m);
++            if (nfd < 0) { close(h); return -1; }
++            addr_out(&ss, sl, a, n); return nfd;
++        }
++        if (errno != EAGAIN || r.nb) return real_err();
++        if (real_wait(r.h, POLLIN, r.rto)) return real_err();
++    }
++}
++
++// Name resolution with Nextendo's emulator rules. The two hosts are resolved with the system's DNS and kept 10 minutes (the last good address stays)
++static int host_resolve4(const char *name, uint32_t *ip_be) {
++    struct addrinfo h = {0}, *r = NULL; h.ai_family = AF_INET;
++    if (getaddrinfo(name, NULL, &h, &r) || !r) return 0;
++    *ip_be = ((const struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr; freeaddrinfo(r); return 1;
++}
++static int dom_under(const char *s, size_t n, const char *d) { size_t k = strlen(d); return n >= k && !memcmp(s + n - k, d, k) && (n == k || s[n - k - 1] == '.'); }
++int dm_net_resolve(const char *name, uint32_t *ip_be) {
++    char low[256]; size_t n = 0;
++    if (!name || !*name) return 0;
++    for (const char *c = name; *c && n < sizeof low - 4; c++) {   // Horizon's resolver puts the environment (lp1) where a name has '%' (Pia's nncs1-%.n.n.srv.nintendo.net)
++        if (*c == '%') { memcpy(low + n, "lp1", 3); n += 3; } else low[n++] = (char)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c);
++    }
++    if (!n) return 0;
++    if (low[n - 1] == '.') n--;
++    low[n] = 0;
++    struct in_addr lit; if (inet_pton(AF_INET, low, &lit) == 1) { *ip_be = lit.s_addr; return 1; }
++    int rule = 0;   // 0 the system's DNS, 1 Nextendo's server host, 2 its NAT host
++    if (dom_under(low, n, "nintendo.net") || dom_under(low, n, "nintendo.com") || dom_under(low, n, "nintendo.co.jp"))
++        rule = !strncmp(low, "nncs2-", 6) && dom_under(low, n, "n.n.srv.nintendo.net") ? 2 : 1;
++    int ok;
++    if (rule) {
++        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint32_t ip[3]; static uint64_t at[3];
++        const char *e = getenv(rule == 1 ? "DM_XC_NX_SERVER" : "DM_XC_NX_NAT"), *host = e && *e ? e : rule == 1 ? "nex.nextendo.network" : "nat.nextendo.network";
++        pthread_mutex_lock(&mu);
++        if (!at[rule] || mono_ns() - at[rule] > 600000000000ull) { uint32_t v; if (host_resolve4(host, &v)) { ip[rule] = v; at[rule] = mono_ns(); } }
++        ok = at[rule] != 0; if (ok) *ip_be = ip[rule];
++        pthread_mutex_unlock(&mu);
++    } else ok = host_resolve4(low, ip_be);
++    static pthread_mutex_t lm = PTHREAD_MUTEX_INITIALIZER; static char seen[48][128]; static int nseen;
++    pthread_mutex_lock(&lm); int fresh = 1; for (int i = 0; i < nseen; i++) if (!strncmp(seen[i], low, 127)) { fresh = 0; break; }
++    if (fresh && nseen < 48) snprintf(seen[nseen++], 128, "%s", low);
++    pthread_mutex_unlock(&lm);
++    if (fresh) { char ip[32] = "-"; if (ok) inet_ntop(AF_INET, ip_be, ip, sizeof ip); NLOG("resolve %s → %s (%s)", low, ip, rule == 1 ? "Nextendo server" : rule == 2 ? "Nextendo NAT" : "DNS"); }
++    return ok;
++}
++// Two layouts of the list: nn::socket::AddrInfo (the C++ GetAddrInfo / FreeAddrInfo taking it) has Linux's field order: flags, family, socktype, protocol, addrlen,
++// then addr (+0x18), canonname (+0x20), next (+0x28) (Mario Kart World's Pia reads [+0x18]: the other order crashed it at main+0x1656314); the C interface
++// (nnsocketGetAddrInfo / FreeAddrInfo) and the overload with the C library's addrinfo have the BSD order, canonname (+0x18) before addr (+0x20) (its gRPC resolver
++// reads [+0x20] at main+0x10de600). The sockaddr is the BSD one the socket calls take either way. hostent is the same on both sides
++typedef struct nx_ai { int flags, family, socktype, protocol; uint32_t addrlen, pad; void *addr; char *canonname; struct nx_ai *next; } nx_ai;   // Linux order; BSD swaps addr and canonname
++_Static_assert(__builtin_offsetof(nx_ai, addr) == 0x18 && __builtin_offsetof(nx_ai, next) == 0x28, "musl addrinfo layout");
++int dm_net_getaddrinfo_as(const char *node, const char *service, const void *hints, void **res, int linux_order) {
++    if (res) *res = NULL;
++    if (!dm_online() || !res) return 4;   // EAI_FAIL, as offline
++    nx_ai hg = {0}; if (hints) memcpy(&hg, hints, 16);   // flags, family, socktype, protocol
++    if (hg.family && hg.family != 2) return 8;   // EAI_NONAME: IPv4 only
++    uint32_t ip;
++    if (!node) ip = hg.flags & 1 ? 0 : htonl(0x7f000001);
++    else if (!dm_net_resolve(node, &ip)) return 8;
++    int port = 0;
++    if (service && *service) { if (*service >= '0' && *service <= '9') port = atoi(service); else if (!strcmp(service, "https")) port = 443; else if (!strcmp(service, "http")) port = 80; else return 9; }   // EAI_SERVICE
++    int types[2], nt = 0; if (hg.socktype) types[nt++] = hg.socktype; else { types[nt++] = 1; types[nt++] = 2; }
++    nx_ai *head = NULL, **tail = &head;
++    for (int i = 0; i < nt; i++) {
++        nx_ai *ai = calloc(1, sizeof *ai + sizeof(struct sockaddr_in)); if (!ai) break;
++        struct sockaddr_in *s4 = (void *)(ai + 1); s4->sin_len = sizeof *s4; s4->sin_family = AF_INET; s4->sin_port = htons((uint16_t)port); s4->sin_addr.s_addr = ip;
++        ai->family = 2; ai->socktype = types[i]; ai->protocol = types[i] == 1 ? 6 : 17; ai->addrlen = sizeof *s4;
++        if (linux_order) ai->addr = s4; else ai->canonname = (char *)s4;   // the BSD order's addr is at +0x18 of this struct's view, where it names canonname
++        *tail = ai; tail = &ai->next;
++    }
++    *res = head; return head ? 0 : 6;   // EAI_MEMORY
++}
++int dm_net_getaddrinfo(const char *node, const char *service, const void *hints, void **res) { return dm_net_getaddrinfo_as(node, service, hints, res, 0); }
++int dm_net_getaddrinfo_nn(const char *node, const char *service, const void *hints, void **res) { return dm_net_getaddrinfo_as(node, service, hints, res, 1); }
++void dm_net_freeaddrinfo(void *ai) { while (ai) { void *next = ((nx_ai *)ai)->next; free(ai); ai = next; } }   // next is at +0x28 in both orders
++void *dm_net_gethostbyname(const char *name) {
++    static __thread struct { struct hostent h; char name[256]; char *aliases[1]; char *addrs[2]; uint32_t ip; } t;
++    if (!dm_online() || !name || !dm_net_resolve(name, &t.ip)) { t_skerr = SK_ENETDOWN; return NULL; }
++    snprintf(t.name, sizeof t.name, "%s", name); t.aliases[0] = NULL; t.addrs[0] = (char *)&t.ip; t.addrs[1] = NULL;
++    t.h.h_name = t.name; t.h.h_aliases = t.aliases; t.h.h_addrtype = AF_INET; t.h.h_length = 4; t.h.h_addr_list = t.addrs;
++    return &t.h;
++}
++// nifm's IP configuration: the device's Wi-Fi (en0), else its cellular (pdp_ip0), else any IPv4 interface that is up and not loopback
++int dm_net_ipconfig(uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns1, uint32_t *dns2) {
++    uint32_t a = 0, m = 0; int best = 9; struct ifaddrs *ifs = NULL, *i;
++    if (!getifaddrs(&ifs)) {
++        for (i = ifs; i; i = i->ifa_next) {
++            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
++            int rank = !strcmp(i->ifa_name, "en0") ? 0 : !strncmp(i->ifa_name, "pdp_ip", 6) ? 1 : 2;
++            if (rank < best) { best = rank; a = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr; m = i->ifa_netmask ? ((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr : 0; }
++        }
++        freeifaddrs(ifs);
++    }
++    if (ip) *ip = a;
++    if (mask) *mask = m;
++    if (gw) *gw = a ? (a & m) | htonl(1) : 0;
++    if (dns1) *dns1 = htonl(0x01010101);
++    if (dns2) *dns2 = htonl(0x08080808);
++    return a ? 0 : -1;
++}
++// ssl's built-in authorities: one entry, Nextendo Network's CA (its servers' chain ends at it; ca_pem of /api/developers/network-config). The SDK's
++// BuiltInCertificateInfo is {u32 id, u32 status, u32 size, u32 pad, u8 *data}, the DER after it in the caller's buffer. DM_XC_NX_CA (a PEM file) replaces it
++static const char k_nx_ca[] =
++    "-----BEGIN CERTIFICATE-----\n"
++    "MIIDTTCCAjWgAwIBAgIUE3VUzsBqRzJr4mmR57zFDNFE8QkwDQYJKoZIhvcNAQEL\n"
++    "BQAwNjEhMB8GA1UEAwwYTmludGVuZG8gQ2xhc3MgMiBDQSAtIEczMREwDwYDVQQK\n"
++    "DAhOaW50ZW5kbzAeFw0yNjA2MjgxNDMyNTZaFw0zNjA2MjUxNDMyNTZaMDYxITAf\n"
++    "BgNVBAMMGE5pbnRlbmRvIENsYXNzIDIgQ0EgLSBHMzERMA8GA1UECgwITmludGVu\n"
++    "ZG8wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDX9qd+gMkWxSW6swys\n"
++    "IoKYpstpveisbdpRo/t8VMcC/Jp2kJtMo7kbYZkNxPQ6i8rnQe+vajWm9eXH7iac\n"
++    "YrRwwKkcxhlRUgHbIxhprOiBKORNv4BMvBPQP2kBeyMVbM4jq15Ym0IdJ/CzvqW2\n"
++    "n0Piievi+060MabftCHph5CRynmh/WUdRYG84z+fVTKqoQlUjbTZVLpWpSFPfQY7\n"
++    "31KEeIlPmm/RsFp8z52hxvmMqZ9PkH3ygc9GghsLFmVjfW041npchn08YvFz7Bcj\n"
++    "tcPLypnjal7q0DR6R0UZeN7A2/OvfhtJxbHC948cEnkzm7XQu0EUKCYuidlO37CU\n"
++    "9xZTAgMBAAGjUzBRMB0GA1UdDgQWBBSDzEjsXmuITcjV0HYchd3/9odp1TAfBgNV\n"
++    "HSMEGDAWgBSDzEjsXmuITcjV0HYchd3/9odp1TAPBgNVHRMBAf8EBTADAQH/MA0G\n"
++    "CSqGSIb3DQEBCwUAA4IBAQBFZeIZGGVae0Q7szj1wB1pgi8cevmMNRQPqt1hAu6W\n"
++    "6IpJobU5Hvt0o046J+3Mcw2ML5ZTbgy9ad0k0dOXmJoahQxQ5pcOzTYV1ljSRBPF\n"
++    "SVwm35fGNFnd3GMW3768VVzTO/VBSUyik2KSTveAfTJv/e6D6GM5Vm+1zbYqUJ08\n"
++    "hzH4wHw3ZWkNAAR5lfRjmQeouIyKzkOZxEvO/874QdSNRu9Hw4KM+5SCTWMo6SPo\n"
++    "sbr0bZDNwV3KaGV1ECxwz7yL5020yfGF0HUOr8PKwoqDSIzV/JOMHjh+bh5CxjlD\n"
++    "Brs/F2G+Pi5J7ye5ZSJ/r3dISgTau1Ig810gPki1OFIF\n"
++    "-----END CERTIFICATE-----\n";
++static size_t nx_ca_der(const uint8_t **out) {
++    static uint8_t der[4096]; static size_t len; static int done;
++    if (!done) {
++        done = 1; char pem[8192] = ""; const char *e = getenv("DM_XC_NX_CA"); const char *src = k_nx_ca;
++        if (e && *e) { FILE *f = fopen(e, "r"); if (f) { size_t k = fread(pem, 1, sizeof pem - 1, f); pem[k] = 0; fclose(f); src = pem; } }
++        const char *p = strstr(src, "-----BEGIN CERTIFICATE-----"), *q = p ? strstr(p, "-----END CERTIFICATE-----") : NULL;
++        if (p && q) {
++            unsigned acc = 0; int bits = 0;
++            for (p += 27; p < q && len < sizeof der; p++) {
++                int v = *p >= 'A' && *p <= 'Z' ? *p - 'A' : *p >= 'a' && *p <= 'z' ? *p - 'a' + 26 : *p >= '0' && *p <= '9' ? *p - '0' + 52 : *p == '+' ? 62 : *p == '/' ? 63 : -1;
++                if (v < 0) continue;
++                acc = acc << 6 | (unsigned)v; bits += 6;
++                if (bits >= 8) { bits -= 8; der[len++] = (uint8_t)(acc >> bits); }
++            }
++        }
++        NLOG("built-in certificate authority: %s, %zu bytes DER (nextendo-online)", e && *e ? e : "Nextendo Network CA (bundled)", len);
++    }
++    *out = der; return len;
++}
++typedef struct { uint32_t id, status, size, pad; const uint8_t *data; } nx_cert_info;
++uint32_t dm_net_ca_bufsize(uint32_t *out) { const uint8_t *d; size_t n = nx_ca_der(&d); if (out) *out = n ? (uint32_t)(sizeof(nx_cert_info) + n) : 0; return n ? RES_OK : RES_FAIL; }
++uint32_t dm_net_ca_certs(void **out, uint8_t *buf, unsigned size, const uint32_t *ids, unsigned count) {
++    const uint8_t *d; size_t n = nx_ca_der(&d);
++    if (!n || !out || !buf || size < sizeof(nx_cert_info) + n) return RES_FAIL;
++    nx_cert_info *info = (nx_cert_info *)buf; memset(info, 0, sizeof *info);
++    info->id = ids && count ? ids[0] : 0; info->size = (uint32_t)n; info->data = buf + sizeof *info; memcpy(buf + sizeof *info, d, n);
++    *out = info;
++    static _Atomic int said; if (!atomic_exchange(&said, 1)) NLOG("ssl built-in certificates asked for %u ids: served Nextendo's CA (%zu bytes)", count, n);
++    return RES_OK;
+ }
+ int dm_sk_socket(int family, int type, int protocol) {
++    if (dm_online()) { int r = real_socket(family, type, protocol); if (r != -2) return r; }   // nextendo-online
+     if (family != 2 || type != 2 || (protocol && protocol != 17)) return sk_fail();
+     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP); pthread_mutex_unlock(&g_efd_m); return fd;
+ }
+ int dm_sk_close(int fd) {
++    { int r = real_close(fd); if (r != -2) return r; }   // nextendo-online
+     dm_host_mutex_lock(&g_efd_m);
+-    if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
++    if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); if (dm_online()) NLOG("close %d: not open", fd); return sk_fail(); }
++    if (dm_online()) NLOG("close %d (%s, count %llu)", fd, g_efd[fd].used == SK_EFD ? "eventfd" : "udp", (unsigned long long)g_efd[fd].count);   // nextendo-online
+     sk_packet *p = g_efd[fd].head;
+     while (p) { sk_packet *next = p->next; free(p); p = next; }
+     g_efd[fd].head = g_efd[fd].tail = NULL; g_efd[fd].used = 0; pthread_cond_broadcast(&g_efd_c);
+@@ -93,18 +420,22 @@ static int efd_read(int fd, uint64_t *out) {
+     dm_host_mutex_lock(&g_efd_m); int r = -1;
+     uint64_t gen = efd_used(fd) ? g_efd[fd].generation : 0;
+     for (;;) {
+-        if (!efd_used(fd) || g_efd[fd].generation != gen) { t_skerr = SK_EBADF; break; }
++        if (!efd_used(fd) || g_efd[fd].generation != gen) { sk_error(SK_EBADF); break; }
+         uint64_t *c = &g_efd[fd].count; int f = g_efd[fd].flags;
+         if (*c) { if (f & 1) { *out = 1; *c -= 1; } else { *out = *c; *c = 0; } r = 0; break; }
+-        if (f & 6) { t_skerr = SK_EAGAIN; break; }
++        if ((f & 6) || dm_online()) { sk_error(SK_EAGAIN); break; }   // nextendo-online: online, a read never blocks (as mkwmp): gRPC polls these and must not sleep in a read during teardown
+         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 100000000);
+     }
+-    pthread_mutex_unlock(&g_efd_m); return r;
++    pthread_mutex_unlock(&g_efd_m);
++    if (dm_online()) { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 64) NLOG("eventfd %d read: %s %llu", fd, r ? "EAGAIN/EBADF" : "got", r ? 0ULL : (unsigned long long)*out); }
++    return r;
+ }
+ static int efd_write(int fd, uint64_t v) {
+     dm_host_mutex_lock(&g_efd_m); int ok = efd_used(fd);
+     if (ok) { g_efd[fd].count += v; pthread_cond_broadcast(&g_efd_c); }
+-    pthread_mutex_unlock(&g_efd_m); return ok ? 0 : sk_error(SK_EBADF);
++    pthread_mutex_unlock(&g_efd_m);
++    if (dm_online()) { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 64 || !ok) NLOG("eventfd %d write %llu%s", fd, (unsigned long long)v, ok ? "" : ": not an eventfd"); }
++    return ok ? 0 : sk_error(SK_EBADF);
+ }
+ // sockaddr_in is {u8 length, u8 family, u16 port, u32 address, padding}, port/address in network byte order. sin_len may be zero in hand-written game code.
+ static int sk_addr_read(const void *a, unsigned n, uint32_t *addr, uint16_t *port) {
+@@ -141,10 +472,13 @@ static int sk_bind_locked(int fd, uint32_t addr, uint16_t port) {
+     g_efd[fd].addr = addr; g_efd[fd].port = port; return 0;
+ }
+ int dm_sk_bind(int fd, const void *a, unsigned n) {
++    { real_t r; if (real_get(fd, &r)) { struct sockaddr_storage ss; socklen_t sl; if (addr_in(a, n, &ss, &sl)) return real_err();   // nextendo-online
++        int rc = bind(r.h, (struct sockaddr *)&ss, sl), e = errno; char who[80]; NLOG("bind %d → %s: %s %d", fd, addr_str(&ss, who, sizeof who), rc ? "errno" : "ok", rc ? e : 0); errno = e; return rc ? real_err() : 0; } }
+     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
+     dm_host_mutex_lock(&g_efd_m); int r = sk_udp_locked(fd) ? sk_bind_locked(fd, addr, port) : sk_error(SK_EBADF); pthread_mutex_unlock(&g_efd_m); return r;
+ }
+ int dm_sk_connect(int fd, const void *a, unsigned n) {
++    { real_t r; if (real_get(fd, &r)) return real_connect(&r, fd, a, n); }   // nextendo-online
+     uint32_t addr = 0; uint16_t port = 0; int disconnect = a && n >= 2 && ((const uint8_t *)a)[1] == 0;
+     if (!disconnect && sk_addr_read(a, n, &addr, &port)) return -1;
+     if (!disconnect && !port) return sk_error(SK_EINVAL);
+@@ -156,6 +490,8 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
+ }
+ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
+     if (!a || !n) return sk_error(SK_EINVAL);
++    { real_t r; if (real_get(fd, &r)) { struct sockaddr_storage ss; socklen_t sl = sizeof ss;   // nextendo-online
++        if (peer ? getpeername(r.h, (struct sockaddr *)&ss, &sl) : getsockname(r.h, (struct sockaddr *)&ss, &sl)) return real_err(); addr_out(&ss, sl, a, n); return 0; } }
+     dm_host_mutex_lock(&g_efd_m); int r;
+     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
+     else if (peer && !g_efd[fd].connected) r = sk_error(SK_ENOTCONN);
+@@ -163,6 +499,7 @@ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
+     pthread_mutex_unlock(&g_efd_m); return r;
+ }
+ int dm_sk_shutdown(int fd, int how) {
++    { real_t r; if (real_get(fd, &r)) { int x = shutdown(r.h, how), e = errno; NLOG("shutdown %d how %d: %s", fd, how, x ? strerror(e) : "ok"); errno = e; return x ? real_err() : 0; } }   // nextendo-online
+     dm_host_mutex_lock(&g_efd_m); int r = 0;
+     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
+     else if (how < 0 || how > 2) r = sk_error(SK_EINVAL);
+@@ -171,6 +508,7 @@ int dm_sk_shutdown(int fd, int how) {
+     pthread_mutex_unlock(&g_efd_m); return r;
+ }
+ int dm_sk_fcntl(int fd, int cmd, int value) {
++    { static _Atomic int said; if (dm_online() && atomic_fetch_add(&said, 1) < 24) NLOG("fcntl %d cmd %d value %#x", fd, cmd, value); }   // nextendo-online: diagnostics
+     dm_host_mutex_lock(&g_efd_m); int r = 0;
+     if (!sk_used(fd)) r = sk_error(SK_EBADF);
+     else if (cmd == 1) r = g_efd[fd].fdflags;
+@@ -182,6 +520,16 @@ int dm_sk_fcntl(int fd, int cmd, int value) {
+ }
+ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size) {
+     if (!value) return sk_error(SK_EINVAL);
++    { real_t r; if (real_get(fd, &r)) {   // nextendo-online: the time-outs are kept here (the host descriptor never blocks), the rest goes to the host as it is
++        if (level == 0xffff && (option == 0x1006 || option == 0x1005) && size >= 16) {
++            int64_t tv[2]; memcpy(tv, value, sizeof tv); if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) return sk_error(SK_EINVAL);
++            dm_host_mutex_lock(&g_efd_m); if (sk_real_locked(fd)) { if (option == 0x1006) g_efd[fd].recv_timeout = tv[0] * 1000000000 + tv[1] * 1000; else g_efd[fd].send_timeout = tv[0] * 1000000000 + tv[1] * 1000; }
++            pthread_mutex_unlock(&g_efd_m); return 0;
++        }
++        if (!setsockopt(r.h, level, option, value, size)) return 0;
++        int e = errno; static _Atomic int said; if (atomic_fetch_add(&said, 1) < 16) NLOG("setsockopt %d level %#x option %#x size %u: errno %d (taken as done)", fd, level, option, size, e);
++        return e == ENOPROTOOPT || e == EINVAL ? 0 : sk_error(e);
++    } }
+     dm_host_mutex_lock(&g_efd_m); int r = 0;
+     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
+     else if (level == 0xffff && (option == 0x1006 || option == 0x1005) && size >= 16) {
+@@ -202,6 +550,15 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
+ }
+ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+     if (!value || !size) return sk_error(SK_EINVAL);
++    { real_t r; if (real_get(fd, &r)) {   // nextendo-online
++        if (level == 0xffff && (option == 0x1006 || option == 0x1005) && *size >= 16) {
++            int64_t ns = option == 0x1006 ? r.rto : r.sto, tv[2] = {ns / 1000000000, ns % 1000000000 / 1000}; memcpy(value, tv, sizeof tv); *size = sizeof tv; return 0;
++        }
++        socklen_t sl = *size; if (getsockopt(r.h, level, option, value, &sl)) { int e = errno; NLOG("getsockopt %d level %#x option %#x: errno %d", fd, level, option, e); errno = e; return real_err(); }
++        if (level == 0xffff && option == 0x1007 && sl >= 4) { int e = *(int *)value; if (e) { NLOG("SO_ERROR %d: %s", fd, strerror(e)); *(int *)value = bsd_to_linux(e); } }   // the game reads Linux errno numbers
++        *size = sl; { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 24) NLOG("getsockopt %d level %#x option %#x: %d", fd, level, option, sl >= 4 ? *(int *)value : -1); }
++        return 0;
++    } }
+     dm_host_mutex_lock(&g_efd_m); int r = 0, v = 0;
+     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
+     else if (level != 0xffff) r = sk_error(42);
+@@ -220,6 +577,7 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+     pthread_mutex_unlock(&g_efd_m); return r;
+ }
+ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const void *a, unsigned al) {
++    { real_t r; if (real_get(fd, &r)) return real_send(&r, data, n, flags, a, al); }   // nextendo-online
+     if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
+     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
+     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
+@@ -264,6 +622,7 @@ long dm_sk_write(int fd, const void *data, unsigned long size) {
+     uint64_t v; memcpy(&v, data, sizeof v); return efd_write(fd, v) ? -1 : (long)sizeof v;
+ }
+ long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, unsigned *al) {
++    { real_t r; if (real_get(fd, &r)) return real_recv(&r, data, n, flags, a, al); }   // nextendo-online
+     if ((!data && n) || (a && !al)) return sk_error(SK_EINVAL);
+     if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) return sk_error(SK_EOPNOTSUPP);
+     dm_host_mutex_lock(&g_efd_m); long r = -1;
+@@ -300,9 +659,37 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
+     }
+     return ready;
+ }
++// poll over host sockets and the service's own descriptors together: the local ones are checked between short host polls
++static int real_poll(sk_pollfd *p, uint64_t n, int ms) {
++    enum { RP_MAX = 128 }; struct pollfd hp[RP_MAX]; int map[RP_MAX], k = 0; uint64_t open = 0, generation[EFD_MAX] = {0};
++    dm_host_mutex_lock(&g_efd_m);
++    for (uint64_t i = 0; i < n && i < RP_MAX; i++) {
++        int fd = p[i].fd; p[i].revents = 0;
++        if (sk_real_locked(fd)) { short ev = p[i].events & 0xff; if (p[i].events & 0x100) ev |= POLLWRNORM; if (p[i].events & 0x200) ev |= POLLWRBAND;   // Linux WRNORM / WRBAND
++            hp[k] = (struct pollfd){g_efd[fd].hfd, ev, 0}; map[k++] = (int)i; }
++        else if (fd >= 0 && sk_used(fd)) { open |= 1ull << fd; generation[fd] = g_efd[fd].generation; }
++    }
++    pthread_mutex_unlock(&g_efd_m);
++    uint64_t t0 = mono_ns(); int64_t limit = (ms < 0 ? 100 : (int64_t)ms) * 1000000;   // an endless wait comes back every 100 ms, as the offline service's
++    for (;;) {
++        int ready = 0;
++        if (open) { dm_host_mutex_lock(&g_efd_m); ready = efd_ready(p, n, open, generation); pthread_mutex_unlock(&g_efd_m); }
++        int64_t left = limit - (int64_t)(mono_ns() - t0);
++        int slice = ready || left <= 0 ? 0 : open ? (left > 5000000 ? 5 : (int)(left / 1000000)) : (int)(left / 1000000);
++        int r = poll(hp, (nfds_t)k, slice);
++        if (r < 0 && errno != EINTR) return real_err();
++        if (r > 0) for (int j = 0; j < k; j++) if (hp[j].revents) { short ask = p[map[j]].events, rv = hp[j].revents & 0xff & ~POLLWRBAND;
++            if ((hp[j].revents & POLLOUT) && (ask & 0x100)) rv |= 0x100; if ((hp[j].revents & POLLWRBAND) && (ask & 0x200)) rv |= 0x200;
++            p[map[j]].revents = rv; ready++;
++            static _Atomic int said; if (atomic_fetch_add(&said, 1) < 300 || (hp[j].revents & (POLLERR | POLLHUP | POLLNVAL))) NLOG("poll host fd %d: events %#x → %#x", hp[j].fd, hp[j].events, hp[j].revents); }
++        if (ready || (int64_t)(mono_ns() - t0) >= limit) return ready;
++    }
++}
+ int dm_sk_poll(void *fds, uint64_t n, int ms) {
+     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
+     if (!p && n) return sk_error(SK_EINVAL);
++    if (dm_online()) { int any = 0; dm_host_mutex_lock(&g_efd_m); for (uint64_t i = 0; i < n; i++) if (sk_real_locked(p[i].fd)) { any = 1; break; } pthread_mutex_unlock(&g_efd_m);
++        if (any) return real_poll(p, n, ms); }   // nextendo-online
+     dm_host_mutex_lock(&g_efd_m);
+     for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_used(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
+     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
+@@ -339,8 +726,8 @@ int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t
+ SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
+ SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
+ SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
+-SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { (void)s; (void)n; return sk_fail(); }
+-SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
++SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { return dm_sk_listen(s, n); }
++SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
+ SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return dm_sk_close(s); }
+ SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 1); }
+ SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 0); }
+@@ -352,7 +739,7 @@ SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void
+ SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { return dm_sk_shutdown(s, how); }
+ HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
+ HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
+-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostEnt21, const char *n) { (void)n; t_skerr = SK_ENETDOWN; return NULL; }
++HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL; online: nextendo-online", void *, h_sk_GetHostEnt21, const char *n) { return dm_net_gethostbyname(n); }
+ HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; }
+ SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
+ // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
+@@ -367,11 +754,11 @@ SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, con
+ HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
+ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
+ HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
+-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
+-    (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
++HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL; online: nextendo-online (nn::socket::AddrInfo, Linux order)", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
++    return dm_net_getaddrinfo_nn(h, s, hint, res);
+ }
+-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
+-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
++HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo", void, h_sk_FreeAddrInfo, void *ai) { dm_net_freeaddrinfo(ai); }
++HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL; online: nextendo-online", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_net_gethostbyname(n); }
+ HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
+ // C interface
+ SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
+@@ -392,7 +779,7 @@ HLE_FORCE("nnsocketSendTo", "local UDP (offline BSD service)", long, h_nsk_SendT
+ HLE_FORCE("nnsocketRecvFrom", "local UDP (offline BSD service)", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
+ HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
+ HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
+-HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
++HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL; online: nextendo-online", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_net_gethostbyname(n); }
+ HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
+ HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
+ 
+@@ -406,8 +793,8 @@ HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "a session of the local
+ HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "pairs with Create (cut)", Result, h_ssl_CtxDestroy, void *self) { (void)self; return RES_OK; }
+ SSF("_ZN2nn3ssl7Context19RegisterInternalPkiEPmNS1_11InternalPkiE", h_ssl_CtxRegPki, void *self, uint64_t *id, int p) { (void)self; (void)id; (void)p; return RES_FAIL; }
+ SSF("_ZN2nn3ssl7Context9RemovePkiEm", h_ssl_CtxRemovePki, void *self, uint64_t id) { (void)self; (void)id; return RES_FAIL; }
+-SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; if (o) *o = 0; return RES_FAIL; }
+-SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { (void)o; (void)b; (void)bs; (void)ids; (void)n; return RES_FAIL; }
++SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; if (dm_online()) return dm_net_ca_bufsize(o); if (o) *o = 0; return RES_FAIL; }
++SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { if (dm_online()) return dm_net_ca_certs(o, b, bs, ids, n); (void)o; (void)b; (void)bs; (void)ids; (void)n; return RES_FAIL; }
+ SSF("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", h_ssl_CnCreate, void *self, void *ctx) { (void)self; (void)ctx; return RES_FAIL; }
+ SSF("_ZN2nn3ssl10Connection7DestroyEv", h_ssl_CnDestroy, void *self) { (void)self; return RES_FAIL; }
+ SSF("_ZN2nn3ssl10Connection11DoHandshakeEv", h_ssl_CnHandshake, void *self) { (void)self; return RES_FAIL; }
+diff --git a/dm/host/hle_net.h b/dm/host/hle_net.h
+index 2a29d398..2e7b1a26 100644
+--- a/dm/host/hle_net.h
++++ b/dm/host/hle_net.h
+@@ -17,3 +17,17 @@ long dm_sk_write(int fd, const void *data, unsigned long size);
+ int dm_sk_poll(void *fds, uint64_t count, int milliseconds);
+ int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, const int64_t *timeout);
+ int dm_sk_errno(void);
++// nextendo-online (DM_XC_ONLINE=1): host sockets, Nextendo Network name rules and CA
++int dm_online(void);
++long dm_sk_sendmsg(int fd, void *msg, int flags);
++long dm_sk_recvmsg(int fd, void *msg, int flags);
++int dm_sk_listen(int fd, int backlog);
++int dm_sk_accept(int fd, void *addr, unsigned *size);
++int dm_net_resolve(const char *name, uint32_t *ip_be);
++int dm_net_getaddrinfo(const char *node, const char *service, const void *hints, void **res);      // the C interface and the C library's addrinfo (BSD order)
++int dm_net_getaddrinfo_nn(const char *node, const char *service, const void *hints, void **res);   // nn::socket::AddrInfo (Linux order)
++void dm_net_freeaddrinfo(void *ai);
++void *dm_net_gethostbyname(const char *name);
++int dm_net_ipconfig(uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns1, uint32_t *dns2);
++uint32_t dm_net_ca_bufsize(uint32_t *out);
++uint32_t dm_net_ca_certs(void **out, uint8_t *buf, unsigned size, const uint32_t *ids, unsigned count);
+diff --git a/dm/host/hle_offline.c b/dm/host/hle_offline.c
+index d5da34e9..f6c89a81 100644
+--- a/dm/host/hle_offline.c
++++ b/dm/host/hle_offline.c
+@@ -88,12 +88,12 @@ HLE_FORCE("_ZN2nn6socket6SelectEiP6fd_setS2_S2_P7timeval", "Poll over process-lo
+ HLE_FORCE("_ZN2nn6socket6SendToEiPKvmiPK8sockaddrj", "local UDP (offline BSD service)", long, h_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return dm_sk_sendto(s, b, n, f, a, al); }
+ HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "local UDP (offline BSD service)", long, h_sk_SendTo2, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return dm_sk_sendto(s, b, n, f, a, al); }
+ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom2, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
+-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_Gai2, const char *h, const char *s, const void *hint, void **res) { (void)h; (void)s; (void)hint; if (res) *res = NULL; return SK_EAI_FAIL; }
+-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAi2, void *ai) { (void)ai; }
++HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", "name resolution (cut): EAI_FAIL; online: nextendo-online", int, h_sk_Gai2, const char *h, const char *s, const void *hint, void **res) { return dm_net_getaddrinfo(h, s, hint, res); }
++HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "pairs with GetAddrInfo", void, h_sk_FreeAi2, void *ai) { dm_net_freeaddrinfo(ai); }
+ HLE_FORCE("_ZN2nn6socket11GAIStrErrorENS0_7AiErrnoE", "resolver error text", const char *, h_sk_GaiStr, int e) { (void)e; return "network unavailable"; }
+ // SDK 11's overloads with plain sockaddr / int arguments (Big Brain Academy: Brain vs. Brain, through Pia)
+ HLE_FORCE("_ZN2nn6socket7ConnectEiPK8sockaddrj", "local UDP (offline BSD service)", int, h_sk_Connect2, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
+-HLE_FORCE("_ZN2nn6socket6AcceptEiP8sockaddrPj", "offline (cut)", int, h_sk_Accept2, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return -1; }
++HLE_FORCE("_ZN2nn6socket6AcceptEiP8sockaddrPj", "offline (cut); online: nextendo-online", int, h_sk_Accept2, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
+ HLE_FORCE("_ZN2nn6socket11GetSockNameEiP8sockaddrPj", "local UDP (offline BSD service)", int, h_sk_GetSockName2, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 0); }
+ HLE_FORCE("_ZN2nn6socket10GetSockOptEiiiPvPj", "local UDP (offline BSD service)", int, h_sk_GetSockOpt2, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getopt(s, l, o, v, n); }
+ HLE_FORCE("_ZN2nn6socket10SetSockOptEiiiPKvj", "local UDP (offline BSD service)", int, h_sk_SetSockOpt2, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setopt(s, l, o, v, n); }
+@@ -131,20 +131,22 @@ HLE_FORCE("_ZN2nn8irsensor30GetImageTransferProcessorStateEPNS0_27ImageTransferP
+ HLE_FORCE("_ZN2nn3ssl7Context15ImportClientPkiEPmPKcS4_jj", "SSL (cut)", Result, h_ssl_ImpCli, void *self, uint64_t *id, const char *a, const char *b, unsigned x, unsigned y) { (void)self; (void)a; (void)b; (void)x; (void)y; if (id) *id = 0; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE", "SSL (cut)", Result, h_ssl_ImpSrv, void *self, uint64_t *id, const char *a, unsigned n, int f) { (void)self; (void)a; (void)n; (void)f; if (id) *id = 0; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn3ssl7Context9ImportCrlEPmPKcj", "SSL (cut)", Result, h_ssl_ImpCrl, void *self, uint64_t *id, const char *a, unsigned n) { (void)self; (void)a; (void)n; if (id) *id = 0; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS0_26BuiltInCertificateInfoBaseEPhjPNS0_15CaCertificateIdEj", "SSL (cut)", Result, h_ssl_Certs,
+-          void **out, uint8_t *buf, unsigned bn, void *ids, unsigned n) { (void)buf; (void)bn; (void)ids; (void)n; if (out) *out = NULL; return RES_FAIL; }
++HLE_FORCE("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS0_26BuiltInCertificateInfoBaseEPhjPNS0_15CaCertificateIdEj", "SSL (cut); online (nextendo-online): Nextendo's CA", Result, h_ssl_Certs,
++          void **out, uint8_t *buf, unsigned bn, void *ids, unsigned n) { if (dm_online()) return dm_net_ca_certs(out, buf, bn, ids, n); (void)buf; (void)bn; (void)ids; (void)n; if (out) *out = NULL; return RES_FAIL; }
+ 
+ // ---------- nifm / nsd: offline ----------
+ HLE_FORCE("_ZN2nn4nifm19SetLocalNetworkModeEb", "offline: the local network mode switch is ignored", void, h_nifm_LocalMode, unsigned on) { (void)on; }
+ HLE_FORCE("_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv", "offline: the network request is not submitted (returns at once, IsNetworkAvailable is always false)", void, h_nifm_SubmitWait, void) {}
+-HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", "offline: no IP configuration", Result, h_nifm_IpCfg, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
++HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", "offline: no IP configuration; online (nextendo-online): the device's", Result, h_nifm_IpCfg, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
++    if (dm_online() && !dm_net_ipconfig(a, b, c, d, e)) return RES_OK;
+     uint32_t *p[5] = {a, b, c, d, e}; for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0; return RES_FAIL;
+ }
+ // SDK 10's functions of the same name take socket::InAddr / in_addr, exactly the other way round from the generation above and in hle_net.c (Super Mario 3D World + Bowser's Fury)
+-HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", "offline: no IP configuration (SDK 10 overload)", Result, h_nifm_IpCfg10, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
++HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", "offline: no IP configuration (SDK 10 overload); online (nextendo-online): the device's", Result, h_nifm_IpCfg10, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
++    if (dm_online() && !dm_net_ipconfig(a, b, c, d, e)) return RES_OK;
+     uint32_t *p[5] = {a, b, c, d, e}; for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0; return RES_FAIL;
+ }
+-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", "offline: no IP (SDK 10 overload)", Result, h_nifm_GetIp10, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
++HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", "offline: no IP (SDK 10 overload); online: nextendo-online", Result, h_nifm_GetIp10, uint32_t *a) { if (a) *a = 0; return dm_online() && !dm_net_ipconfig(a, NULL, NULL, NULL, NULL) ? RES_OK : RES_FAIL; }
+ // SDK 21 (Star Fox): the IPv4 and IPv6 configurations at once, with their counts
+ HLE_FORCE("_ZN2nn4nifm18GetCurrentIpConfigEPNS0_10Ipv4ConfigEPiPNS0_10Ipv6ConfigES3_ii", "offline: no IP configuration (SDK 21 overload)", Result, h_nifm_IpCfg21,
+           void *v4, int *n4, void *v6, int *n6, int c4, int c6) { (void)v4; (void)v6; (void)c4; (void)c6; if (n4) *n4 = 0; if (n6) *n6 = 0; return RES_FAIL; }
+@@ -165,11 +167,11 @@ HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountId
+           int *count, void *out, int off, int n, const void *filt) { (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEiiRKNS0_12FriendFilterE", "friend ID list is empty (cut)", Result, h_fr_IdList2,
+           int *count, void *out, const void *uid, int off, int n, const void *filt) { (void)out; (void)uid; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL; }
+-HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPbRKNS_7account3UidE", "friend list unavailable (cut)", Result, h_fr_ListAvail, uint8_t *out, const void *uid) { (void)uid; *out = 0; return RES_OK; }
+-HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextERKNS_7account3UidE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsure, void *ctx, const void *uid) { (void)ctx; (void)uid; return RES_FAIL; }
++HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPbRKNS_7account3UidE", "friend list unavailable (cut); online (nextendo-online): available (empty; Mario Kart World's Online Play gate asks for a ready list)", Result, h_fr_ListAvail, uint8_t *out, const void *uid) { (void)uid; *out = (uint8_t)dm_online(); { static int said; if (!said++) LOG("[net] friends: list availability asked, %s", dm_online() ? "available" : "unavailable"); } return RES_OK; }
++HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextERKNS_7account3UidE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsure, void *ctx, const void *uid) { (void)ctx; (void)uid; return dm_online() ? RES_OK : RES_FAIL; }
+ HLE_FORCE("_ZN2nn7friends12AsyncContext7HasDoneEPb", "async context: always done", Result, h_fr_AcHasDone, void *self, uint8_t *done) { (void)self; *done = 1; return RES_OK; }
+ HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS_7account3UidERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameESA_", "play history is not registered (cut)",
+-          Result, h_fr_PlayHist2, const void *uid, const void *key, const void *a, const void *b) { (void)uid; (void)key; (void)a; (void)b; return RES_FAIL; }
++          Result, h_fr_PlayHist2, const void *uid, const void *key, const void *a, const void *b) { (void)uid; (void)key; (void)a; (void)b; return dm_online() ? RES_OK : RES_FAIL; }
+ 
+ // ---------- ngc: newer SDK overloads (with bool). Always judged as no profanity ----------
+ HLE_FORCE("_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb", "profanity filter init; the host has no word list", Result, h_ngc_Init3, void *self, void *work, uint64_t sz, unsigned check) { (void)self; (void)work; (void)sz; (void)check; return RES_OK; }
+@@ -182,7 +184,10 @@ HLE_FORCE("_ZN2nn3ngc46MaskProfanityWordsInTextForPlatformRegionChinaEPc", "Chin
+ 
+ // ---------- err: error display applet. Only logged, no UI is shown ----------
+ HLE_FORCE("_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", "error display applet; the host only logs it", void, h_err_ShowCode, uint64_t code) { DM_APPLET("error"); LOG("game asks to show an error: %04u-%04u", (unsigned)(code & 0xffffffff), (unsigned)(code >> 32)); }
+-HLE_FORCE("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", "error display applet; the host only logs it", void, h_err_ShowVar, const void *v) { DM_APPLET("error"); (void)v; LOG("game asks to show an error (ErrorResultVariant)"); }
++HLE_FORCE("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", "error display applet; the host only logs it", void, h_err_ShowVar, const void *v) { DM_APPLET("error"); const uint32_t *w = v;   // nextendo-online: the variant's words, and each as a Result (2000 + module, description)
++    if (!w) { LOG("game asks to show an error (ErrorResultVariant)"); return; }
++    LOG("game asks to show an error (ErrorResultVariant): %08x %08x %08x %08x; as Results: %04u-%04u / %04u-%04u / %04u-%04u", w[0], w[1], w[2], w[3],
++        2000 + (w[1] & 0x1ff), (w[1] >> 9) & 0x1fff, 2000 + (w[2] & 0x1ff), (w[2] >> 9) & 0x1fff, 2000 + (w[0] & 0x1ff), (w[0] >> 9) & 0x1fff); }
+ HLE_FORCE("_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", "add-on content version mismatch error applet; the host only logs it", void, h_err_AocVer, void) { DM_APPLET("error"); LOG("game asks to show an error: add-on content version mismatch"); }
+ // A Switch 2 Edition's program asks it when its upgrade add-on is older than it needs: Super Mario Bros. Wonder's Switch 2 program 1.2.1 reads aocup:/System/AocUpgradeVersion.txt and stops
+ // below 3 (main+0x132b9b4); the console then asks the player to update the add-on. Unhooked, the SDK's applet call crashed on a null handle (sdk StartLibraryAppletImmediately)
+@@ -224,14 +229,14 @@ HLE_FORCE("_ZN2nn3web11ShowWebPageEPNS0_18WebPageReturnValueERKNS0_14ShowWebPage
+ // Octopath Traveler 0 imports the offline HTML page applet too (pages shipped in the game's HTML document NCA, which the host does not extract)
+ 
+ // ---------- C interface (nnsocket* / nnssl*): offline as well. The arguments are all in registers and the host does not look at them ----------
+-HLE_FORCE("nnsocketAccept", "offline (cut)", int, h_c_sk_Accept, void) { return -1; }
+-HLE_FORCE("nnsocketListen", "offline (cut)", int, h_c_sk_Listen, void) { return -1; }
+-HLE_FORCE("nnsocketRecvMsg", "offline (cut)", int, h_c_sk_RecvMsg, void) { return -1; }
+-HLE_FORCE("nnsocketSendMsg", "offline (cut)", int, h_c_sk_SendMsg, void) { return -1; }
++HLE_FORCE("nnsocketAccept", "offline (cut); online: nextendo-online", int, h_c_sk_Accept, int s, void *a, unsigned *n) { return dm_sk_accept(s, a, n); }
++HLE_FORCE("nnsocketListen", "offline (cut); online: nextendo-online", int, h_c_sk_Listen, int s, int n) { return dm_sk_listen(s, n); }
++HLE_FORCE("nnsocketRecvMsg", "offline (cut); online: nextendo-online", long, h_c_sk_RecvMsg, int s, void *m, int f) { return dm_sk_recvmsg(s, m, f); }
++HLE_FORCE("nnsocketSendMsg", "offline (cut); online: nextendo-online", long, h_c_sk_SendMsg, int s, void *m, int f) { return dm_sk_sendmsg(s, m, f); }
+ HLE_FORCE("nnsocketShutdown", "local UDP (offline BSD service)", int, h_c_sk_Shutdown, int s, int h) { return dm_sk_shutdown(s, h); }
+-HLE_FORCE("nnsocketGetAddrInfoWithOptions", "name resolution with resolver options (cut): EAI_FAIL", int, h_c_sk_GaiOpt, const char *h, const char *s, const void *hint, void **res, const void *o, unsigned long n) { (void)h; (void)s; (void)hint; (void)o; (void)n; if (res) *res = NULL; return SK_EAI_FAIL; }
+-HLE_FORCE("nnsocketGetAddrInfo", "name resolution (cut): EAI_FAIL", int, h_c_sk_Gai, const char *h, const char *s, const void *hint, void **res) { (void)h; (void)s; (void)hint; if (res) *res = NULL; return SK_EAI_FAIL; }
+-HLE_FORCE("nnsocketFreeAddrInfo", "pairs with GetAddrInfo (cut)", void, h_c_sk_FreeAi, void *ai) { (void)ai; }
++HLE_FORCE("nnsocketGetAddrInfoWithOptions", "name resolution with resolver options (cut): EAI_FAIL; online: nextendo-online", int, h_c_sk_GaiOpt, const char *h, const char *s, const void *hint, void **res, const void *o, unsigned long n) { (void)o; (void)n; return dm_net_getaddrinfo(h, s, hint, res); }
++HLE_FORCE("nnsocketGetAddrInfo", "name resolution (cut): EAI_FAIL; online: nextendo-online", int, h_c_sk_Gai, const char *h, const char *s, const void *hint, void **res) { return dm_net_getaddrinfo(h, s, hint, res); }
++HLE_FORCE("nnsocketFreeAddrInfo", "pairs with GetAddrInfo", void, h_c_sk_FreeAi, void *ai) { dm_net_freeaddrinfo(ai); }
+ HLE_FORCE("nnsocketGAIStrError", "resolver error text", const char *, h_c_sk_GaiStr, int e) { (void)e; return "network unavailable"; }
+ 
+ // ---------- bcat: news / data delivered from the server (Super Mario Odyssey). Initialize talks to the bcat service (an SDK abort without it); mounting the delivery cache fails,
+diff --git a/dm/host/hle_sdk16.c b/dm/host/hle_sdk16.c
+index 30de70c6..8fa98938 100644
+--- a/dm/host/hle_sdk16.c
++++ b/dm/host/hle_sdk16.c
+@@ -1,6 +1,7 @@
+ // System service interfaces used by games on newer SDKs (16.x): oe / time / pl (shared font) / vi vsync / diag.
+ // On the real device all of these go through Horizon system services (IPC); the host gives values directly or makes them "unavailable".
+ #include "hle.h"
++#include "hle_net.h"   // nextendo-online: dm_online
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -50,7 +51,7 @@ HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTaskD1Ev", "network c
+ HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask10InitializeENS_2os14EventClearModeE", "network clock task init (offline)", Result, h_time_NcInit, void *self, int mode) { (void)self; (void)mode; return RES_OK; }
+ HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9StartTaskEv", "network clock task start: finishes at once with failure", Result, h_time_NcStart, void *self) { (void)self; hle_signal_system_event(g_ev_netclock); return RES_OK; }
+ HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask14GetFinishEventEv", "network clock task finish event: already signalled", void *, h_time_NcEvent, void *self) { (void)self; hle_signal_system_event(g_ev_netclock); return g_ev_netclock; }
+-HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9GetResultEv", "network clock task result: offline, failure", Result, h_time_NcResult, void *self) { (void)self; return RES_FAIL; }
++HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9GetResultEv", "network clock task result: offline, failure; online (nextendo-online): success (the host clock is network-set)", Result, h_time_NcResult, void *self) { (void)self; return dm_online() ? RES_OK : RES_FAIL; }
+ 
+ // The host has none of the original system shared fonts (0 standard / 1 Simplified Chinese / 2 Simplified Chinese extension / 3 Traditional Chinese / 4 Korean / 5 Nintendo extension) and uses stand-ins,
+ //   one file per type in $DM_FONT_DIR (font_file), all made by dm/tools/make_shared_fonts.py: types 0-4 are unhinted cuts of one source font (macOS's Arial Unicode), each with its type's characters,
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+index b7d30be9..0592d31f 100644
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -1421,7 +1421,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
+         uint64_t id = regs[1], v = 0;
+         switch (id) {
+-        case I_CoreMask: v = 7; break;
++        case I_CoreMask: {   // nextendo-online: DM_XC_CORE_MASK, the cores the game's NPDM declares (Mario Kart World: 0-5, 0x3f). Its gRPC sizes per-CPU
++            // channelz counters by this mask's highest core (GetThreadAvailableCoreMask) and indexes them by GetCurrentCoreNumber: with 7, threads on cores 3-5
++            // wrote past the array (a call count and a timestamp), and leaving online crashed in ChannelTrace's event list
++            static uint64_t m; if (!m) { const char *e = getenv("DM_XC_CORE_MASK"); uint64_t x = e && *e ? strtoull(e, NULL, 0) : 0; m = x ? x : 7; }
++            v = m; break; }
+         case I_PriorityMask: v = 0; break;
+         case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
+         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
+diff --git a/dm/host/hle_time.c b/dm/host/hle_time.c
+index 225e2cd1..adc8df7b 100644
+--- a/dm/host/hle_time.c
++++ b/dm/host/hle_time.c
+@@ -2,6 +2,7 @@
+ // Layout follows the public Horizon ABI: PosixTime = int64 seconds; CalendarTime = {s16 year, s8 month/day/hour/minute/second};
+ // CalendarAdditionalInfo = {u32 day of week, u32 day of year, char time zone name[8], u32 DST, s32 UTC offset in seconds}.
+ #include "hle.h"
++#include "hle_net.h"   // nextendo-online: dm_online
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <stdatomic.h>
+ #include <time.h>
+@@ -193,7 +194,7 @@ HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditi
+           Result, h_time_ToCalendarTimeRule, CalendarTime *ct, CalendarAdditionalInfo *ai, const int64_t *pt, const void *rule) { (void)rule; return h_time_ToCalendarTime(ct, ai, pt); }
+ // Whether the network clock's last sync is recent enough (the service compares the steady time point of its context with now). The host does not know when its clock last synced,
+ // so it never claims it: the answer a Switch gives when its last sync is old
+-HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", "network clock accuracy (time service): the host does not know its last sync, never sufficient", unsigned, h_time_NetAccurate, void) { return 0; }
++HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", "network clock accuracy (time service): the host does not know its last sync, never sufficient; online (nextendo-online): sufficient", unsigned, h_time_NetAccurate, void) { return dm_online(); }
+ // Clock snapshot (Tears of the Kingdom: CreateWithStandardSystemClock asks the time service, which the host never opens → abort in sm::Initialize). 0xD0 bytes, laid out
+ // as Ryujinx lays out the service's ClockSnapshot and as this SDK's constructor clears it (its last store is the byte at +0xcd): +0x00 user clock context {offset,
+ // steady time point}, +0x20 network clock context, +0x40 user time, +0x48 network time, +0x50 / +0x58 user / network calendar, +0x60 / +0x78 their additional info,
+diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
+index b97766cf..6a457c87 100644
+--- a/dm/ios/Sources/Launcher.swift
++++ b/dm/ios/Sources/Launcher.swift
+@@ -53,6 +53,8 @@ private struct LauncherView: View {
+     @State private var pickingCloudFolder = false
+     @State private var cloudFolder = ""
+     @State private var cloudNote = ""
++    @State private var nxPreparing = false   // Nextendo online play: the session is being made ready before Play
++    @State private var nxProblem: String?
+ 
+     var body: some View {
+         GeometryReader { geometry in
+@@ -89,6 +91,10 @@ private struct LauncherView: View {
+                 cloudNote = "That folder could not be opened — try a different one."
+             }
+         }
++        .alert("Nextendo online play", isPresented: Binding(get: { nxProblem != nil }, set: { if !$0 { nxProblem = nil } })) {
++            Button("Start anyway") { nxProblem = nil; startAfterNextendo() }
++            Button("Cancel", role: .cancel) { nxProblem = nil }
++        } message: { Text(nxProblem ?? "") }
+         .confirmationDialog(SaveSyncReport.chooseTitle, isPresented: isAsking(.choose), titleVisibility: .visible, presenting: report) { r in
+             Button(r.localLabel(here: "iPhone")) { go(r.localChoice) }
+             Button(r.cloudLabel) { go(r.cloudChoice) }
+@@ -144,7 +150,8 @@ private struct LauncherView: View {
+ 
+     private var settingsList: some View {
+         List {
+-            ForEach(m.sections, id: \.self) { section in
++            NextendoSection(m: m)   // Nextendo online play: the switch, the account and signing in, together and first
++            ForEach(m.sections.filter { $0 != "Online" }, id: \.self) { section in
+                 let rows = m.rows(in: section)
+                 if !rows.isEmpty {
+                     Section(section) {
+@@ -185,8 +192,11 @@ private struct LauncherView: View {
+     }
+ 
+     @ViewBuilder var playButton: some View {
+-        let button = Button(action: start) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking)
++        let button = Button(action: start) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking || nxPreparing)
+         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
++        if nxPreparing {
++            HStack(spacing: 6) { ProgressView(); Text("Connecting to Nextendo…").font(.callout).foregroundStyle(.secondary) }
++        }
+         if checking {
+             VStack(spacing: 6) {
+                 HStack(spacing: 6) { ProgressView(); Text("Checking the cloud save…").font(.callout).foregroundStyle(.secondary) }
+@@ -202,6 +212,20 @@ private struct LauncherView: View {
+     /// Play, once the cloud's save is compared with this iPhone's (save_sync_report, SaveSyncReport): a save that changed on both sides is the player's pick, not the
+     /// newer file's, and a cloud save that did not come is said so before the game starts without it.
+     private func start() {
++        // Nextendo online play: with it on and an account signed in, the session first (tokens and configuration into the environment); a problem is said before the game starts
++        if (m.values["DM_XC_ONLINE"] ?? "0") == "1" && NextendoAccount.shared.signedIn && !nxPreparing {
++            nxPreparing = true
++            NextendoAccount.shared.prepare { problem in
++                DispatchQueue.main.async {
++                    nxPreparing = false
++                    if let problem { fputs("launcher: Nextendo: \(problem)\n", stderr); nxProblem = problem } else { startAfterNextendo() }
++                }
++            }
++            return
++        }
++        startAfterNextendo()
++    }
++    private func startAfterNextendo() {
+         dm_cloud_saves_env()   // DM_SAVE_SYNC from the picked folder, as the game's mount will read it (front_ios.m calls it again at the start)
+         let folder = getenv("DM_SAVE_SYNC").map { String(cString: $0) }
+         guard let folder, SaveSyncReport.syncEnabled(folder) else { go(nil); return }
+diff --git a/dm/ios/Sources/NextendoLogin.swift b/dm/ios/Sources/NextendoLogin.swift
+new file mode 100644
+index 00000000..12f9e014
+--- /dev/null
++++ b/dm/ios/Sources/NextendoLogin.swift
+@@ -0,0 +1,228 @@
++// nextendo-online: signing in to Nextendo Network for online play (the launcher's Nextendo section), with any registered application's client ID and any account.
++// Nextendo's rules (wiki.nextendo.network/developers): the player signs in on nextendo.network itself (password or QR code, never in this app), through OAuth 2.0
++// PKCE as a public client with a loopback redirect (http://127.0.0.1:<port>/callback); the refresh token lasts 30 days and each renewal returns a new one. Before a
++// game starts with Online play on, the session is made ready: a fresh access token, the game token (POST /api/nex-token: nx2, 24 h), the network configuration
++// (GET /api/developers/network-config: server_host, nat_host, ca_pem) and the account's online status (GET /api/online-status with the nx2). They go to the host
++// as DM_XC_NX_TOKEN / _PID / _NAME / _SERVER / _NAT / _CA (hle_net.c, hle_account.c). The client ID is the player's (Settings, or DM_XC_NX_CLIENT in env.txt);
++// the refresh token is in the keychain; nothing is written to log.txt but the user name and the steps' outcomes
++import AuthenticationServices
++import CryptoKit
++import Foundation
++import Network
++import Security
++import SwiftUI
++import UIKit
++
++final class NextendoAccount: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
++    static let shared = NextendoAccount()
++    static let api = "https://nextendo.network/api"
++    // Only what online play needs: an application may be registered without identity / friends / presence, and a scope it was not given fails the sign-in
++    // ("this application requested a scope it may not use"). The user name and PID then come from /api/nex-token. DM_XC_NX_SCOPE asks for more
++    static var scopes: String { getenv("DM_XC_NX_SCOPE").map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 } ?? "game.matchmaking" }
++
++    @Published var username = UserDefaults.standard.string(forKey: "nx_username") ?? ""
++    @Published var pid = UserDefaults.standard.string(forKey: "nx_pid") ?? ""
++    @Published var busy = false
++    @Published var note = ""
++    // The registered application's client ID, fixed by the build (DM_XC_NX_CLIENT in the app's env.txt, from build.conf's EXTRA_ENV): not a player setting
++    var clientId: String { getenv("DM_XC_NX_CLIENT").map { String(cString: $0) } ?? "" }
++    var signedIn: Bool { refreshToken() != nil }
++    var port: UInt16 { getenv("DM_XC_NX_PORT").flatMap { UInt16(String(cString: $0)) } ?? 47830 }
++    var redirect: String { "http://127.0.0.1:\(port)/callback" }
++    private var session: ASWebAuthenticationSession?
++    private var listener: NWListener?
++
++    // ---- keychain: the refresh token ----
++    private let kc: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "nxnative.nextendo", kSecAttrAccount as String: "refresh_token"]
++    func refreshToken() -> String? {
++        var q = kc; q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
++        var out: AnyObject?
++        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data, let s = String(data: d, encoding: .utf8), !s.isEmpty else { return nil }
++        return s
++    }
++    private func storeRefresh(_ t: String?) {
++        SecItemDelete(kc as CFDictionary)
++        guard let t, let d = t.data(using: .utf8) else { return }
++        var q = kc; q[kSecValueData as String] = d; q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++        SecItemAdd(q as CFDictionary, nil)
++    }
++    private func setProfile(name: String, pid: String) {
++        UserDefaults.standard.set(name, forKey: "nx_username"); UserDefaults.standard.set(pid, forKey: "nx_pid")
++        DispatchQueue.main.async { self.username = name; self.pid = pid }
++    }
++
++    // ---- HTTP ----
++    private func call(_ method: String, _ path: String, form: [String: String]? = nil, bearer: String? = nil, done: @escaping (Int, [String: Any]?) -> Void) {
++        guard let url = URL(string: Self.api + path) else { done(0, nil); return }
++        var r = URLRequest(url: url, timeoutInterval: 15); r.httpMethod = method
++        if let bearer { r.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
++        if let form {
++            var c = URLComponents(); c.queryItems = form.map { URLQueryItem(name: $0.key, value: $0.value) }
++            r.httpBody = (c.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
++            r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
++        }
++        URLSession.shared.dataTask(with: r) { data, resp, _ in
++            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
++            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
++            done(code, json)
++        }.resume()
++    }
++    private static func str(_ j: [String: Any]?, _ k: String) -> String? {
++        guard let v = j?[k] else { return nil }
++        if let s = v as? String { return s }
++        if let n = v as? NSNumber { return n.stringValue }
++        return nil
++    }
++
++    // ---- sign in: PKCE, the loopback listener, the system's web sign-in sheet (a private session, so another account can sign in) ----
++    func signIn() {
++        let id = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !id.isEmpty else { note = "No client ID in this build: set DM_XC_NX_CLIENT (env.txt or the build's environment) to your Nextendo Developers application."; return }
++        busy = true; note = "Opening the Nextendo sign-in page…"
++        var raw = [UInt8](repeating: 0, count: 48); _ = SecRandomCopyBytes(kSecRandomDefault, raw.count, &raw)
++        let verifier = Data(raw).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
++        let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
++        let state = UUID().uuidString
++        var c = URLComponents(string: Self.api + "/oauth/authorize")!
++        c.queryItems = [URLQueryItem(name: "response_type", value: "code"), URLQueryItem(name: "client_id", value: id), URLQueryItem(name: "redirect_uri", value: redirect),
++                        URLQueryItem(name: "code_challenge", value: challenge), URLQueryItem(name: "code_challenge_method", value: "S256"),
++                        URLQueryItem(name: "scope", value: Self.scopes), URLQueryItem(name: "state", value: state)]
++        guard let authURL = c.url else { finish("The sign-in address is not valid."); return }
++        guard startListener(state: state, got: { [weak self] code in self?.exchange(code: code, verifier: verifier, clientId: id) }) else {
++            finish("Cannot receive the sign-in result on local port \(port) (in use?). Set DM_XC_NX_PORT to another port in env.txt."); return
++        }
++        let s = ASWebAuthenticationSession(url: authURL, callbackURLScheme: "nxnative-nextendo") { [weak self] _, err in
++            // The redirect goes to the loopback listener, not to this callback: the sheet only ends here when the player closes it
++            guard let self else { return }
++            DispatchQueue.main.async { if self.busy && self.listener != nil { self.stopListener(); self.finish(err == nil ? "" : "Sign-in cancelled.") } }
++        }
++        s.presentationContextProvider = self
++        s.prefersEphemeralWebBrowserSession = true
++        session = s
++        if !s.start() { stopListener(); finish("Cannot open the sign-in page.") }
++    }
++    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
++        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
++    }
++    private func startListener(state: String, got: @escaping (String) -> Void) -> Bool {
++        stopListener()
++        let params = NWParameters.tcp
++        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
++        params.allowLocalEndpointReuse = true
++        guard let l = try? NWListener(using: params) else { return false }
++        l.newConnectionHandler = { [weak self] conn in
++            conn.start(queue: .main)
++            conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, _ in
++                let req = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
++                let line = req.split(separator: "\r\n").first.map(String.init) ?? ""
++                let parts = line.split(separator: " ")
++                var code: String?, st: String?, error: String?, desc: String?
++                if parts.count >= 2, let comps = URLComponents(string: "http://127.0.0.1" + parts[1]), comps.path == "/callback" {
++                    for q in comps.queryItems ?? [] { if q.name == "code" { code = q.value } else if q.name == "state" { st = q.value } else if q.name == "error" { error = q.value } else if q.name == "error_description" { desc = q.value } }
++                }
++                let ok = code != nil && st == state
++                let body = ok ? "<html><body style='font-family:-apple-system;text-align:center;padding-top:30%'><h2>Signed in</h2><p>You can return to the app.</p></body></html>"
++                              : "<html><body style='font-family:-apple-system;text-align:center;padding-top:30%'><h2>Sign-in not completed</h2><p>\(error ?? "Please try again.")</p></body></html>"
++                let bytes = Data(body.utf8)
++                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
++                conn.send(content: Data(resp.utf8) + bytes, completion: .contentProcessed { _ in conn.cancel() })
++                guard parts.count >= 2, line.contains("/callback") else { return }
++                self?.stopListener(); self?.session?.cancel(); self?.session = nil
++                if ok, let code { got(code) } else { self?.finish(error.map { "Sign-in refused: \($0)\(desc.map { " (\($0))" } ?? "")" } ?? "The sign-in result is not valid; please try again.") }
++            }
++        }
++        l.start(queue: .main); listener = l; return true
++    }
++    private func stopListener() { listener?.cancel(); listener = nil }
++    private func exchange(code: String, verifier: String, clientId: String) {
++        note = "Completing sign-in…"
++        call("POST", "/oauth/token", form: ["grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "client_id": clientId, "code_verifier": verifier]) { [weak self] st, j in
++            guard let self else { return }
++            guard st == 200, let access = Self.str(j, "access_token"), let refresh = Self.str(j, "refresh_token") else {
++                self.finish("Sign-in failed (HTTP \(st)\(Self.str(j, "error").map { ", \($0)" } ?? "")). Check the client ID and the redirect URI registered for it: \(self.redirect)"); return
++            }
++            self.storeRefresh(refresh)
++            // The name and PID from the game token, which game.matchmaking gives (userinfo needs identity)
++            self.call("POST", "/nex-token", bearer: access) { st2, t in
++                let name = Self.str(t, "username") ?? "", pid = Self.str(t, "pid") ?? ""
++                self.setProfile(name: name, pid: pid)
++                fputs("launcher: Nextendo: signed in as \(name.isEmpty ? "?" : name) (nex-token HTTP \(st2))\n", stderr)
++                self.finish(st2 == 200 ? "" : st2 == 403 ? "Signed in, but the application lacks the game.matchmaking scope: enable it in Nextendo Developers, then sign in again." : "Signed in (could not read the user name, HTTP \(st2)).")
++            }
++        }
++    }
++    private func finish(_ msg: String) { DispatchQueue.main.async { self.busy = false; self.note = msg } }
++
++    func signOut() {
++        if let r = refreshToken() { call("POST", "/oauth/revoke", form: ["token": r]) { _, _ in } }
++        storeRefresh(nil); setProfile(name: "", pid: ""); note = "Signed out."
++        fputs("launcher: Nextendo: signed out\n", stderr)
++    }
++    func switchAccount() { if refreshToken() != nil { storeRefresh(nil); setProfile(name: "", pid: "") }; signIn() }
++
++    // ---- before a game starts with Online play on: the session's tokens and configuration into the environment. done(nil) ready, done(message) not ----
++    func prepare(done: @escaping (String?) -> Void) {
++        let id = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let refresh = refreshToken(), !id.isEmpty else { done("Not signed in to Nextendo (the launcher's Online section)."); return }
++        call("POST", "/oauth/token", form: ["grant_type": "refresh_token", "refresh_token": refresh, "client_id": id]) { [weak self] st, j in
++            guard let self else { return }
++            guard st == 200, let access = Self.str(j, "access_token") else {
++                if st == 400 || st == 401 { self.storeRefresh(nil); self.setProfile(name: "", pid: "") }
++                done("The Nextendo sign-in has expired (HTTP \(st)); please sign in again."); return
++            }
++            if let r = Self.str(j, "refresh_token") { self.storeRefresh(r) }
++            self.call("POST", "/nex-token", bearer: access) { st2, t in
++                guard st2 == 200, let nx2 = Self.str(t, "nex_token") else {
++                    done(st2 == 403 ? "The application lacks the game.matchmaking scope: add it in Nextendo Developers, then sign in again." : "Could not get the game token (HTTP \(st2))."); return
++                }
++                let pid = Self.str(t, "pid") ?? self.pid, name = Self.str(t, "username") ?? self.username
++                self.setProfile(name: name, pid: pid)
++                self.call("GET", "/developers/network-config", bearer: access) { st3, cfg in
++                    self.call("GET", "/online-status", bearer: nx2) { _, os in
++                        if let allow = os?["allow"] as? Bool, !allow {
++                            let reason = Self.str(os, "reason") ?? "unknown"
++                            let why = ["unverified": "the e-mail address is not verified", "discord_unlinked": "no Discord account is linked", "suspended": "the account is suspended", "disabled": "online play is disabled", "elsewhere": "the account is online elsewhere"][reason] ?? reason
++                            done("Nextendo does not allow online play for this account: \(why)."); return
++                        }
++                        setenv("DM_XC_NX_TOKEN", nx2, 1); setenv("DM_XC_NX_PID", pid, 1); setenv("DM_XC_NX_NAME", name, 1)
++                        if st3 == 200 {
++                            if let h = Self.str(cfg, "server_host"), !h.isEmpty { setenv("DM_XC_NX_SERVER", h, 1) }
++                            if let h = Self.str(cfg, "nat_host"), !h.isEmpty { setenv("DM_XC_NX_NAT", h, 1) }
++                            if let pem = Self.str(cfg, "ca_pem"), pem.contains("BEGIN CERTIFICATE") {
++                                let f = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("nextendo-ca.pem")
++                                if (try? pem.write(to: f, atomically: true, encoding: .utf8)) != nil { setenv("DM_XC_NX_CA", f.path, 1) }
++                            }
++                        }
++                        fputs("launcher: Nextendo: session ready for \(name) (network-config HTTP \(st3))\n", stderr)
++                        done(nil)
++                    }
++                }
++            }
++        }
++    }
++}
++
++struct NextendoSection: View {
++    @ObservedObject var nx = NextendoAccount.shared
++    @ObservedObject var m: LauncherModel
++    var body: some View {
++        Section {
++            Toggle(isOn: Binding(get: { (m.values["DM_XC_ONLINE"] ?? "0") == "1" }, set: { m.values["DM_XC_ONLINE"] = $0 ? "1" : "0" })) { Text("Online play (Nextendo)") }
++            HStack {
++                Text("Account")
++                Spacer()
++                Text(nx.signedIn ? (nx.username.isEmpty ? "Signed in" : nx.username) : "Not signed in").foregroundStyle(.secondary)
++            }
++            if nx.busy { HStack { ProgressView(); Text(nx.note).font(.callout).foregroundStyle(.secondary) } }
++            else if nx.signedIn {
++                Button("Switch account") { nx.switchAccount() }
++                Button("Sign out", role: .destructive) { nx.signOut() }
++            } else {
++                Button("Sign in to Nextendo") { nx.signIn() }
++            }
++            if !nx.busy && !nx.note.isEmpty { Text(nx.note).font(.footnote).foregroundStyle(.secondary) }
++        } header: { Text("Online") } footer: {
++            Text("You sign in on Nextendo's own page (e-mail and password, or Discord); the app never sees the password. A sign-in lasts 30 days and renews with use. With Online play on, Play fetches the day's game token first. The account needs a verified e-mail address and a linked Discord account.")
++        }
++    }
++}
